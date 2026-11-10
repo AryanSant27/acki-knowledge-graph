@@ -295,19 +295,27 @@ def _cmd_eval(settings: Settings, args: argparse.Namespace) -> int:
         if args.eval_command == "label":
             nodes = evaluation.sample_for_labeling(store, pid, n=args.n, threshold=threshold)
             seen = {n.id for n in nodes}
-            nodes += [n for n in evaluation.audit_sample(store, pid, n=5) if n.id not in seen]
-            evaluation.label_loop(store, pid, nodes, ask=input, show=print)
+            audit = [n for n in evaluation.audit_sample(store, pid, n=5) if n.id not in seen]
+            evaluation.label_loop(store, pid, nodes + audit, ask=input, show=print,
+                                  audit_ids={n.id for n in audit})
             return 0
         report = evaluation.evaluation_report(store, pid)
         print(f"labeled: {report.labeled}")
         print(f"precision (all labeled): {_fmt(report.precision_all)}")
-        print(f"precision (auto-approved): {_fmt(report.precision_auto_approved)}")
-        print(f"wrong rate (auto-approved): {_fmt(report.wrong_rate_auto_approved)}")
+        print(f"precision (auto-approved, audit; {report.n_audit_labeled} labeled): "
+              f"{_fmt(report.precision_auto_approved)}")
+        print(f"wrong rate (auto-approved, audit): {_fmt(report.wrong_rate_auto_approved)}")
+        print(f"auto-approved incl. biased sample labels: precision "
+              f"{_fmt(report.precision_auto_approved_pooled)}, wrong rate "
+              f"{_fmt(report.wrong_rate_auto_approved_pooled)}")
         print(f"current threshold: {threshold:.2f}")
         print(f"suggested threshold: {_fmt(report.suggested_threshold)}")
+        demanded = evaluation.tighten_demanded(store, settings, pid)
         new = evaluation.tighten_threshold(store, settings, pid)
         if new is not None:
             print(f"audited wrong rate is above 3%: raised auto-approve threshold to {new}")
+        elif demanded:
+            print("audit looks bad but the threshold is already at the maximum (1.0)")
     return 0
 
 

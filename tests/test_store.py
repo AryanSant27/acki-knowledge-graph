@@ -365,7 +365,7 @@ def test_v1_database_upgraded_with_new_guards(tmp_path):
     with Store(path) as s:
         names = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {"events_no_replace", "status_history_no_replace", "provenance_no_delete"} <= names
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
 
 
 def test_find_node_by_normalized_title_is_project_scoped(store):
@@ -418,6 +418,46 @@ def test_label_counts_by_type_is_project_scoped(store):
     assert store.label_counts_by_type("nope") == {}
 
 
+def test_labeled_and_unlabeled_scored_nodes_are_project_scoped_and_ordered(store):
+    a = _node(store, title="A")
+    b = _node(store, title="B")
+    c = _node(store, title="C")
+    d = _node(store, title="D")
+    other = _node(store, title="Z", project="p2")
+    for nid, conf in ((a, 0.5), (b, 0.6), (c, 0.7), (other, 0.9)):
+        store.set_confidence(nid, conf)  # d keeps NULL confidence
+    store.record_label(c, "wrong", source="audit")
+    store.record_label(a, "correct")
+    store.record_label(other, "correct")
+    assert [(n.id, lab) for n, lab in store.labeled_nodes("p1")] == [(a, "correct"), (c, "wrong")]
+    assert [(n.id, lab) for n, lab in store.labeled_nodes("p1", source="audit")] == [(c, "wrong")]
+    assert [n.id for n, _ in store.labeled_nodes("p2")] == [other]
+    assert store.labeled_nodes("nope") == []
+    assert [n.id for n in store.unlabeled_scored_nodes("p1")] == [b]  # not d (NULL), not a/c (labeled)
+    assert [n.id for n in store.unlabeled_scored_nodes("p2")] == []
+    with pytest.raises(ValueError):
+        store.record_label(b, "correct", source="bogus")
+
+
+def test_v3_database_upgraded_with_label_source(tmp_path):
+    path = tmp_path / "v3.db"
+    with Store(path) as s:
+        a = _node(s)
+        s._conn.execute("DROP TABLE labels")
+        s._conn.execute("CREATE TABLE labels (record_id TEXT PRIMARY KEY, label TEXT NOT NULL "
+                        "CHECK (label IN ('correct','wrong','noise')), at TEXT NOT NULL)")
+        s._conn.execute("INSERT INTO labels VALUES (?, 'correct', 't')", (a,))
+        s._conn.execute("DELETE FROM schema_version")
+        s._conn.execute("INSERT INTO schema_version VALUES (3)")
+    with Store(path) as s:
+        assert s._conn.execute("SELECT source FROM labels").fetchall() == [("sample",)]
+        s.record_label(a, "wrong", source="audit")
+        assert s._conn.execute("SELECT label, source FROM labels").fetchall() == [("wrong", "audit")]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
+    with Store(path):  # idempotent re-open
+        pass
+
+
 def test_set_confidence(store):
     a = _node(store)
     store.set_confidence(a, 0.9)
@@ -449,7 +489,7 @@ def test_v2_database_upgraded_with_review_log(tmp_path):
         a = _node(s)
         s.record_review(a, "f")
         assert s.get_review_fingerprint(a) == "f"
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
 
 
 def test_decisions_sharing_entity_is_project_scoped_and_filtered(store):

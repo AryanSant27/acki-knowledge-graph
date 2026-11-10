@@ -30,7 +30,7 @@ from acki_kg.quotes import normalize_for_match
 from acki_kg.scanner import scan
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -178,6 +178,15 @@ class Store:
             row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
             if row[0] is not None and row[0] >= SCHEMA_VERSION:
                 return
+        has_labels = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
+        ).fetchone()
+        if has_labels and "source" not in {r[1] for r in self._conn.execute("PRAGMA table_info(labels)")}:
+            # v4: labels.source (ALTER is not idempotent in SQL, so it is guarded here)
+            self._conn.execute(
+                "ALTER TABLE labels ADD COLUMN source TEXT NOT NULL DEFAULT 'sample' "
+                "CHECK (source IN ('sample','audit'))"
+            )
         # schema.sql is idempotent (IF NOT EXISTS everywhere), so re-running it on an
         # older database adds the objects introduced since that version.
         sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -707,10 +716,15 @@ class Store:
         return [_node_row(r[:-1]) for r in rows]
 
     def record_label(
-        self, record_id: str, label: Literal["correct", "wrong", "noise"], *, actor: str = "system"
+        self, record_id: str, label: Literal["correct", "wrong", "noise"], *, actor: str = "system",
+        source: Literal["sample", "audit"] = "sample",
     ) -> None:
+        """Record (or replace) a human label. ``source`` is where the record came from: a
+        non-random, near-threshold 'sample' or the random weekly 'audit'."""
         if label not in LABELS:
             raise ValueError(f"unknown label {label!r}")
+        if source not in ("sample", "audit"):
+            raise ValueError(f"unknown label source {source!r}")
         with self.transaction():
             exists = self._conn.execute(
                 "SELECT 1 FROM nodes WHERE id = ? UNION ALL SELECT 1 FROM edges WHERE id = ?",
@@ -719,11 +733,12 @@ class Store:
             if not exists:
                 raise ValueError(f"record {record_id!r} does not exist")
             self._conn.execute(
-                "INSERT INTO labels(record_id, label, at) VALUES (?, ?, ?) "
-                "ON CONFLICT(record_id) DO UPDATE SET label = excluded.label, at = excluded.at",
-                (record_id, label, _now()),
+                "INSERT INTO labels(record_id, label, at, source) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(record_id) DO UPDATE SET label = excluded.label, at = excluded.at, "
+                "source = excluded.source",
+                (record_id, label, _now(), source),
             )
-            self._log("label", record_id, actor, {"label": label})
+            self._log("label", record_id, actor, {"label": label, "source": source})
 
     def label_counts_by_type(self, project_id: str) -> dict[str, tuple[int, int]]:
         """Per node type in the project: (labeled 'correct' count, total labeled count). Node labels only."""
@@ -734,12 +749,15 @@ class Store:
         ).fetchall()
         return {t: (int(c), int(total)) for t, c, total in rows}
 
-    def labeled_nodes(self, project_id: str) -> list[tuple[NodeRow, str]]:
-        """(node, label) for every labeled node of the project, oldest node first."""
+    def labeled_nodes(
+        self, project_id: str, *, source: Literal["sample", "audit"] | None = None
+    ) -> list[tuple[NodeRow, str]]:
+        """(node, label) for every labeled node of the project (optionally only labels of one
+        ``source``), oldest node first."""
         rows = self._conn.execute(
             f"SELECT {_NODE_COLS}, l.label FROM labels l JOIN nodes n ON n.id = l.record_id "
-            "WHERE n.project_id = ? ORDER BY n.seq",
-            (project_id,),
+            "WHERE n.project_id = ? AND (? IS NULL OR l.source = ?) ORDER BY n.seq",
+            (project_id, source, source),
         ).fetchall()
         return [(_node_row(r[:-1]), r[-1]) for r in rows]
 

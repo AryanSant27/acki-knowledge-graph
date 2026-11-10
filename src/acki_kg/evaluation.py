@@ -31,6 +31,9 @@ class EvalReport:
     precision_auto_approved: float | None
     wrong_rate_auto_approved: float | None
     suggested_threshold: float | None
+    n_audit_labeled: int
+    precision_auto_approved_pooled: float | None
+    wrong_rate_auto_approved_pooled: float | None
 
 
 def _spread(items: list[NodeRow], k: int) -> list[NodeRow]:
@@ -67,20 +70,28 @@ def sample_for_labeling(store: Store, project_id: str, *, n: int = 25, threshold
 def evaluation_report(store: Store, project_id: str) -> EvalReport:
     """Precision numbers over this project's labeled nodes.
 
-    * labeled: number of labeled nodes.
-    * precision_all: correct / labeled (None when nothing is labeled).
-    * precision_auto_approved / wrong_rate_auto_approved: correct / wrong over labeled nodes that
-      were auto-approved (status_history: to 'supported' by auto:reviewer, reason 'auto_approved:...';
-      still counted if a human changed the status later); None when there are none.
-    * suggested_threshold: the LOWEST t among the distinct confidence scores of labeled nodes
-      (ascending) such that, among labeled nodes with confidence >= t, there are at least 5, the
-      correct fraction is >= 0.90 and the wrong fraction is < 0.03. None if no t qualifies.
-      Labeled nodes with NULL confidence take no part in this search.
+    Each label has a source: 'sample' (stratified, concentrated near the threshold, so BIASED)
+    or 'audit' (random auto-approved nodes, so an UNBIASED estimate of auto-approval quality).
+
+    * labeled: number of labeled nodes (all sources).
+    * precision_all: correct / labeled over all labels (BIASED, sample-influenced; None if none).
+    * n_audit_labeled: labeled auto-approved nodes whose label came from the audit.
+    * precision_auto_approved / wrong_rate_auto_approved (UNBIASED): correct / wrong over
+      audit-origin labels of auto-approved nodes (status_history: to 'supported' by auto:reviewer,
+      reason 'auto_approved:...'; still counted if a human changed the status later). None when
+      there are none.
+    * precision_auto_approved_pooled / wrong_rate_auto_approved_pooled (BIASED): the same over
+      labels of ANY source on auto-approved nodes; shown for comparison only.
+    * suggested_threshold (a calibration-by-sample search, uses ALL labels): the LOWEST t among
+      the distinct confidence scores of labeled nodes (ascending) such that, among labeled nodes
+      with confidence >= t, there are at least 5, the correct fraction is >= 0.90 and the wrong
+      fraction is < 0.03. None if no t qualifies. Labeled NULL-confidence nodes take no part.
     """
     labeled = store.labeled_nodes(project_id)
     total = len(labeled)
     auto_ids = store.auto_approved_node_ids(project_id)
-    auto = [(n, lab) for n, lab in labeled if n.id in auto_ids]
+    auto_all = [(n, lab) for n, lab in labeled if n.id in auto_ids]
+    auto_audit = [(n, lab) for n, lab in store.labeled_nodes(project_id, source="audit") if n.id in auto_ids]
 
     def frac(rows: list[tuple[NodeRow, str]], label: str) -> float | None:
         return sum(1 for _, lab in rows if lab == label) / len(rows) if rows else None
@@ -99,9 +110,12 @@ def evaluation_report(store: Store, project_id: str) -> EvalReport:
     return EvalReport(
         labeled=total,
         precision_all=frac(labeled, "correct"),
-        precision_auto_approved=frac(auto, "correct"),
-        wrong_rate_auto_approved=frac(auto, "wrong"),
+        precision_auto_approved=frac(auto_audit, "correct"),
+        wrong_rate_auto_approved=frac(auto_audit, "wrong"),
         suggested_threshold=suggested,
+        n_audit_labeled=len(auto_audit),
+        precision_auto_approved_pooled=frac(auto_all, "correct"),
+        wrong_rate_auto_approved_pooled=frac(auto_all, "wrong"),
     )
 
 
@@ -122,26 +136,54 @@ def audit_sample(
     return rng.sample(pool, min(n, len(pool))) if n > 0 else []
 
 
-def tighten_threshold(store: Store, settings: Settings, project_id: str) -> float | None:
-    """Raise the stored auto-approve threshold override when the audit says auto-approval is too loose.
+SEEN_KEY = "tighten_audit_labels_seen"
 
-    Looks at labeled auto-approved nodes: if there are at least 5 and their wrong-rate exceeds
-    0.03, writes override ``auto_approve_threshold`` = min(effective + 0.05, 1.0) rounded to 2
-    decimals (actor "system") and returns it. Otherwise (including when the threshold is already
-    1.0) returns None and writes nothing. It never lowers the threshold.
-    """
-    labeled = store.labeled_nodes(project_id)
+
+def _qualifying_audit(store: Store, project_id: str, threshold: float) -> list[str]:
+    """Labels ('correct'/'wrong'/'noise') of audit-origin labeled auto-approved nodes whose
+    computed confidence is >= threshold (i.e. that would still be auto-approved at it)."""
     auto_ids = store.auto_approved_node_ids(project_id)
-    audited = [lab for n, lab in labeled if n.id in auto_ids]
-    if len(audited) < MIN_AT_THRESHOLD:
-        return None
-    if sum(1 for lab in audited if lab == "wrong") / len(audited) <= MAX_WRONG_RATE:
+    return [lab for n, lab in store.labeled_nodes(project_id, source="audit")
+            if n.id in auto_ids and n.confidence is not None and n.confidence >= threshold - _EPS]
+
+
+def _seen(store: Store, project_id: str) -> int:
+    try:
+        return max(0, int(store.get_override(f"{SEEN_KEY}:{project_id}") or 0))
+    except ValueError:
+        return 0
+
+
+def tighten_demanded(store: Store, settings: Settings, project_id: str) -> bool:
+    """True when fresh, unbiased audit evidence says auto-approval is too loose (see tighten_threshold)."""
+    labels = _qualifying_audit(store, project_id, effective_threshold(store, settings))
+    if len(labels) < MIN_AT_THRESHOLD or len(labels) - _seen(store, project_id) < MIN_AT_THRESHOLD:
+        return False
+    return sum(1 for lab in labels if lab == "wrong") / len(labels) > MAX_WRONG_RATE
+
+
+def tighten_threshold(store: Store, settings: Settings, project_id: str) -> float | None:
+    """Raise the stored auto-approve threshold override when the AUDIT says auto-approval is too loose.
+
+    Evidence is audit-origin labels (random auto-approved nodes) ONLY, restricted to nodes whose
+    computed confidence is >= the current effective threshold (nodes that would no longer be
+    auto-approved are not evidence against it). It acts only if at least 5 such labels exist, at
+    least 5 of them are NEW since the last tightening (mark stored via set_override under
+    ``tighten_audit_labels_seen:<project>``), and their wrong-rate exceeds 0.03. Then it writes
+    override ``auto_approve_threshold`` = min(effective + 0.05, 1.0) rounded to 2 decimals (actor
+    "system"), updates the mark to the number of audit labels qualifying at the NEW threshold,
+    and returns the new value. Otherwise (including when already at 1.0) returns None and writes
+    nothing. It never lowers the threshold.
+    """
+    if not tighten_demanded(store, settings, project_id):
         return None
     current = effective_threshold(store, settings)
     new = min(round(current + TIGHTEN_STEP, 2), 1.0)
     if new <= current:
         return None
     store.set_override("auto_approve_threshold", str(new), actor="system")
+    store.set_override(f"{SEEN_KEY}:{project_id}", str(len(_qualifying_audit(store, project_id, new))),
+                       actor="system")
     return new
 
 
@@ -164,8 +206,10 @@ def label_loop(
     *,
     ask: Callable[[str], str],
     show: Callable[[str], None],
+    audit_ids: set[str] | None = None,
 ) -> int:
-    """Interactive labeling over ``nodes``; returns how many were labeled."""
+    """Interactive labeling over ``nodes``; returns how many were labeled. Nodes whose id is in
+    ``audit_ids`` are recorded with source 'audit', all others with source 'sample'."""
     if not nodes:
         show("nothing to label")
         return 0
@@ -184,7 +228,8 @@ def label_loop(
                 return done
             if choice in ("c", "w", "n"):
                 label = {"c": "correct", "w": "wrong", "n": "noise"}[choice]
-                store.record_label(current.id, label, actor=ACTOR)  # type: ignore[arg-type]
+                src = "audit" if current.id in (audit_ids or ()) else "sample"
+                store.record_label(current.id, label, actor=ACTOR, source=src)  # type: ignore[arg-type]
                 done += 1
                 break
             if choice == "s":

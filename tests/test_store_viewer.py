@@ -175,6 +175,14 @@ def test_neighbour_ids_one_hop_hides_history_by_default(store):
     assert store.neighbour_ids("p1", []) == set()
 
 
+def test_project_ids_with_nodes(store):
+    assert store.project_ids_with_nodes() == []
+    _n(store, "a", project="p1")
+    _n(store, "b", project="p2")
+    _n(store, "c", project="p2")
+    assert sorted(store.project_ids_with_nodes()) == ["p1", "p2"]
+
+
 def test_no_raw_sql_injection_via_ids(store):
     a = _n(store)
     assert store.neighbour_ids("p1", ["x' OR '1'='1", a]) == set()

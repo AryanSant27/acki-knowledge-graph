@@ -81,7 +81,7 @@ class Retrieval:
 
     # ---- helpers ---------------------------------------------------------
 
-    def _view(self, n: NodeRow) -> RecordView:
+    def node_labels(self, n: NodeRow) -> list[str]:
         labels: list[str] = []
         if n.status == "unverified":
             labels.append("unverified")
@@ -96,9 +96,12 @@ class Retrieval:
             for c in self._store.status_history_for(n.id)
         ):
             labels.append("auto_approved")
+        return labels
+
+    def _view(self, n: NodeRow) -> RecordView:
         return RecordView(
             id=n.id, type=n.type, title=n.title, body=n.body, status=n.status,
-            confidence=n.confidence, provenance=self._store.provenance_for(n.id), labels=labels,
+            confidence=n.confidence, provenance=self._store.provenance_for(n.id), labels=self.node_labels(n),
         )
 
     def _node(self, project_id: str, node_id: str) -> NodeRow | None:

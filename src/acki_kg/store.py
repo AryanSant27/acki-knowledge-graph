@@ -720,6 +720,9 @@ class Store:
         row = self._conn.execute("SELECT project_id FROM nodes ORDER BY updated_at DESC, seq DESC LIMIT 1").fetchone()
         return row[0] if row else None
 
+    def project_ids_with_nodes(self) -> list[str]:
+        return [r[0] for r in self._conn.execute("SELECT DISTINCT project_id FROM nodes ORDER BY project_id")]
+
     def project_counts(self, project_id: str) -> ProjectCounts:
         total = self._conn.execute("SELECT COUNT(*) FROM nodes WHERE project_id = ?", (project_id,)).fetchone()[0]
         return ProjectCounts(len(self.review_queue(project_id)), len(self.pending_edges(project_id)), int(total))

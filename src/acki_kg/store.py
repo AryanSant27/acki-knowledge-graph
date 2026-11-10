@@ -594,6 +594,22 @@ class Store:
         ).fetchall()
         return [_node_row(r) for r in rows]
 
+    def decisions_sharing_entity(self, project_id: str, decision_id: str) -> list[NodeRow]:
+        """Other non-rejected Decisions of this project that AFFECT an Entity the given Decision AFFECTS.
+
+        Most recently created first. Rejected AFFECTS edges do not count as sharing.
+        """
+        rows = self._conn.execute(
+            f"SELECT DISTINCT {_NODE_COLS}, n.seq FROM nodes n "
+            "JOIN edges e2 ON e2.src_id = n.id AND e2.type = 'AFFECTS' AND e2.status != 'rejected' "
+            "JOIN edges e1 ON e1.dst_id = e2.dst_id AND e1.type = 'AFFECTS' AND e1.status != 'rejected' "
+            "WHERE e1.src_id = ? AND e1.project_id = ? AND e2.project_id = ? "
+            "AND n.project_id = ? AND n.type = 'Decision' AND n.status != 'rejected' AND n.id != ? "
+            "ORDER BY n.seq DESC",
+            (decision_id, project_id, project_id, project_id, decision_id),
+        ).fetchall()
+        return [_node_row(r[:-1]) for r in rows]
+
     def record_label(
         self, record_id: str, label: Literal["correct", "wrong", "noise"], *, actor: str = "system"
     ) -> None:

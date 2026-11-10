@@ -450,3 +450,25 @@ def test_v2_database_upgraded_with_review_log(tmp_path):
         s.record_review(a, "f")
         assert s.get_review_fingerprint(a) == "f"
         assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
+
+
+def test_decisions_sharing_entity_is_project_scoped_and_filtered(store):
+    ent = _node(store, "cache", type="Entity")
+    other_ent = _node(store, "queue", type="Entity")
+    new = _node(store, "New")
+    old1 = _node(store, "Old1")
+    old2 = _node(store, "Old2")
+    rej = _node(store, "Rejected")
+    unrelated = _node(store, "Unrelated")
+    foreign_ent = _node(store, "cache", type="Entity", project="p2")
+    foreign = _node(store, "Foreign", project="p2")
+    for d in (new, old1, old2, rej):
+        store.add_edge("p1", d, "AFFECTS", ent, provenance=P)
+    store.add_edge("p1", old1, "AFFECTS", other_ent, provenance=P)  # second shared path must not duplicate
+    store.add_edge("p1", new, "AFFECTS", other_ent, provenance=P)
+    store.add_edge("p1", unrelated, "AFFECTS", other_ent, provenance=P)
+    store.add_edge("p2", foreign, "AFFECTS", foreign_ent, provenance=P)
+    store.set_status(rej, "rejected", actor="human", reason="no")
+    got = [n.id for n in store.decisions_sharing_entity("p1", new)]
+    assert got == [unrelated, old2, old1]
+    assert store.decisions_sharing_entity("p2", new) == []

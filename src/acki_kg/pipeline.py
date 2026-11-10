@@ -12,6 +12,7 @@ rolls the whole transaction back, leaving the cursor unchanged.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,15 +20,17 @@ from uuid import uuid4
 
 from .config import Settings
 from .extractor import chunk_turns, extract_chunk
-from .llm import LlmClient
+from .llm import LlmClient, LlmError
 from .project import Project
 from .quotes import normalize_for_match, validate_quote
 from .review import signals_for
 from .reader import read_session_meta, read_transcript
 from .scanner import mask, scan
 from .store import Store
+from .supersession import find_supersession_candidates
 from .types import EdgeType, NodeType, Provenance, Turn
 
+log = logging.getLogger(__name__)
 ACTOR = "extractor"
 SESSION_QUOTE_CHARS = 200
 _MAX_MASK_PASSES = 5
@@ -207,6 +210,8 @@ def ingest_session(
         f"from {meta.first_ts or '?'} to {meta.last_ts or '?'}"
     )
 
+    new_decisions: list[str] = []
+
     # ---- one write transaction ---------------------------------------------
     with store.transaction():
         if store.get_cursor(session_id) != cursor:
@@ -232,6 +237,8 @@ def ingest_session(
                     needs_human=rec.needs_human, actor=ACTOR,
                 )
                 report.nodes_created += 1
+                if rec.type == "Decision":
+                    new_decisions.append(rec.node_id)
             else:
                 rec.node_id = existing.id
                 store.add_provenance(existing.id, [rec.provenance], actor=ACTOR)
@@ -261,6 +268,16 @@ def ingest_session(
         store.set_cursor(session_id, read.next_line)
 
     report.rejected_no_quote = extracted.rejected
+
+    # ---- supersession proposals: after commit, so LLM calls never hold the write lock ----
+    try:
+        for decision_id in new_decisions:
+            try:
+                find_supersession_candidates(store, counting, settings, pid, decision_id)
+            except LlmError as exc:  # ingest is already committed; store errors propagate
+                log.warning("supersession pass failed for %s: %s", decision_id, exc)
+    finally:
+        report.llm_calls = counting.calls
     return report
 
 

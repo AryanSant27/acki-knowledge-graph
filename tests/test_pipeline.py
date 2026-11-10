@@ -9,6 +9,7 @@ from acki_kg.extractor import ExtractedEdge, ExtractedRecord, ExtractionError, E
 from acki_kg.pipeline import IngestReport, ingest_session
 from acki_kg.project import Project
 from acki_kg.store import Store
+from acki_kg.types import Provenance
 
 SID = "sess-0001"
 KEY = "sk-ant-api03-" + "A" * 40  # obviously fake planted secret
@@ -387,3 +388,35 @@ def test_signals_stored_for_new_and_merged_nodes(store, settings, tmp_path, proj
     run(store, FakeLlm([again]), settings, path, project)
     merged = store.get_node(dec.id)
     assert merged.confirmed_in_session is True and merged.corroborating_turns >= 1
+
+
+def test_pipeline_proposes_supersession_for_new_decision(store, settings, transcript, project):
+    old_prov = [Provenance("old-sess", "t0", "earlier we picked JSON files for the store", "r0")]
+    ent = store.add_node("p_test", "Entity", "local store", "the store", provenance=old_prov)
+    old = store.add_node("p_test", "Decision", "Use JSON files", "json", provenance=old_prov)
+    store.add_edge("p_test", old, "AFFECTS", ent, provenance=old_prov)
+    extraction = result(
+        [R("d1", "Decision", "Use SQLite for local store", "We decided to use SQLite for the local store", "a1"),
+         R("en1", "Entity", "local store", "the local store", "a1")],
+        [E("d1", "AFFECTS", "en1", "We decided to use SQLite for the local store", "a1")],
+    )
+    verdict = json.dumps({"supersedes": True, "reason": "replaces JSON files"})
+    client = FakeLlm([extraction, verdict])
+    report = run(store, client, settings, transcript, project)
+    new = store.find_node("p_test", "Decision", "Use SQLite for local store")
+    edge = store.find_edge("p_test", new.id, "SUPERSEDES", old)
+    assert edge is not None and edge.status == "unverified"
+    assert report.llm_calls == 2
+    assert store.get_node(old).status == "unverified"
+    # LLM failure in the pass does not fail or undo the ingest
+    from acki_kg.llm import LlmError
+    lines = base_lines() + [line("a9", "assistant", "We decided to use Redis for the local store cache.")]
+    write_transcript(transcript, lines)
+    again = result(
+        [R("d1", "Decision", "Use Redis for cache", "We decided to use Redis for the local store cache", "a9"),
+         R("en1", "Entity", "local store", "the local store cache", "a9")],
+        [E("d1", "AFFECTS", "en1", "We decided to use Redis for the local store cache", "a9")],
+    )
+    report2 = run(store, FakeLlm([again, LlmError("down")]), settings, transcript, project)
+    assert store.find_node("p_test", "Decision", "Use Redis for cache") is not None
+    assert report2.nodes_created >= 1

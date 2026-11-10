@@ -171,3 +171,85 @@ def test_get_record_other_project_returns_none(store, r):
     a = N(store, "redis cache", project="p1")
     assert r.get_record("p2", a) is None
     assert r.get_record("p1", "n_missing") is None
+
+
+def test_unverified_supersession_marked_unconfirmed_and_ordered_last(store, r):
+    new = N(store, "redis cache", "redis new")
+    cand = N(store, "memcached", "older candidate")
+    conf = N(store, "redis evidence", type="Evidence")
+    store.add_edge("p1", new, "SUPERSEDES", cand, provenance=P)  # unverified
+    store.add_edge("p1", new, "SUPPORTED_BY", conf, provenance=P)
+    pkg = r.assemble_task_context("p1", "redis cache", token_budget=10000)
+    ids = [i.record.id for i in pkg.items]
+    assert ids.index(cand) > ids.index(conf)
+    it = pkg.items[ids.index(cand)]
+    assert it.reason == "proposed: may be superseded by redis cache (unconfirmed)"
+    assert "unconfirmed_supersession" in it.record.labels
+
+
+def test_unverified_supersession_mirror_wording(store, r):
+    old = N(store, "redis cache", "redis old")
+    newer = N(store, "memcached swap", "newer candidate")
+    store.add_edge("p1", newer, "SUPERSEDES", old, provenance=P)
+    pkg = r.assemble_task_context("p1", "redis cache", token_budget=10000)
+    it = next(i for i in pkg.items if i.record.id == newer)
+    assert it.reason == "proposed: may supersede redis cache (unconfirmed)"
+    assert "unconfirmed_supersession" in it.record.labels
+
+
+def test_supported_supersession_keeps_confirmed_wording(store, r):
+    new = N(store, "redis cache", "redis new")
+    cand = N(store, "memcached", "older candidate")
+    store.add_edge("p1", new, "SUPERSEDES", cand, provenance=P, status="supported")
+    it = next(i for i in r.assemble_task_context("p1", "redis cache", token_budget=10000).items
+              if i.record.id == cand)
+    assert it.reason == "superseded by redis cache"
+    assert "unconfirmed_supersession" not in it.record.labels
+
+
+def test_history_long_chain_no_recursion_error(store, r):
+    ids = [N(store, "d0")]
+    for i in range(1, 1500):
+        ids.append(N(store, f"d{i}"))
+        store.add_edge("p1", ids[-1], "SUPERSEDES", ids[-2], provenance=P)
+    h = r.get_decision_history("p1", ids[700])
+    assert [v.id for v in h] == ids
+
+
+def test_history_diamonds_terminate(store, r):
+    top = N(store, "top")
+    prev = top
+    all_ids = [top]
+    for i in range(30):
+        a, b, join = N(store, f"a{i}"), N(store, f"b{i}"), N(store, f"j{i}")
+        for x in (a, b):
+            store.add_edge("p1", x, "SUPERSEDES", prev, provenance=P)
+            store.add_edge("p1", join, "SUPERSEDES", x, provenance=P)
+        all_ids += [a, b, join]
+        prev = join
+    h = r.get_decision_history("p1", top)
+    assert len(h) == len(all_ids) == len({v.id for v in h})
+
+
+def test_history_cycle_terminates(store, r):
+    a, b = N(store, "a"), N(store, "b")
+    store.add_edge("p1", a, "SUPERSEDES", b, provenance=P)
+    store.add_edge("p1", b, "SUPERSEDES", a, provenance=P)
+    assert {v.id for v in r.get_decision_history("p1", a)} == {a, b}
+
+
+def test_keyword_reason_falls_back_to_full_text_match(store, r, monkeypatch):
+    n = N(store, "caching layer", "uses caches")
+    row = store.get_node(n)
+    monkeypatch.setattr(store, "search_fts", lambda *a, **k: [row])  # e.g. a prefix/stem-style match
+    pkg = r.assemble_task_context("p1", "cach", token_budget=10000)
+    assert pkg.items[0].reason == "full-text match"
+
+
+def test_search_punctuation_and_limit_clamp(store, r):
+    for i in range(3):
+        N(store, f"redis {i}")
+    assert r.search_knowledge("p1", "!!! ??? \"(") == []
+    assert len(r.search_knowledge("p1", "redis", limit=-5)) == 1
+    assert len(r.search_knowledge("p1", "redis", limit=0)) == 1
+    assert len(r.search_knowledge("p1", "redis", limit=500)) == 3

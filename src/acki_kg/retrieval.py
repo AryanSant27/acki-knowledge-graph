@@ -179,26 +179,53 @@ class Retrieval:
                     stack.append(other)
                 olds.setdefault(e.src_id, set()).add(e.dst_id)
 
-        def depth(i: str, visiting: frozenset[str] = frozenset()) -> int:
-            if i in visiting:  # cycle guard
-                return 0
-            return 1 + max((depth(o, visiting | {i}) for o in olds.get(i, ()) if o in found), default=-1)
+        # Longest-path depth, computed once, iteratively (no recursion limit, linear on DAGs);
+        # edges that close a cycle (to a node still on the DFS stack) are ignored.
+        depths: dict[str, int] = {}
+        on_stack: set[str] = set()
+        for root in found:
+            if root in depths:
+                continue
+            work = [(root, iter(sorted(olds.get(root, ()))))]
+            on_stack.add(root)
+            best = {root: -1}
+            while work:
+                node, it = work[-1]
+                for o in it:
+                    if o not in found or o in on_stack:
+                        continue
+                    if o in depths:
+                        best[node] = max(best[node], depths[o])
+                        continue
+                    on_stack.add(o)
+                    best[o] = -1
+                    work.append((o, iter(sorted(olds.get(o, ())))))
+                    break
+                else:
+                    work.pop()
+                    on_stack.discard(node)
+                    depths[node] = best[node] + 1
+                    if work:
+                        parent = work[-1][0]
+                        best[parent] = max(best[parent], depths[node])
 
         # created_at can tie at clock resolution, so chain depth breaks ties (superseder after superseded).
-        ordered = sorted(found.values(), key=lambda n: (n.created_at, depth(n.id), n.id))
+        ordered = sorted(found.values(), key=lambda n: (n.created_at, depths[n.id], n.id))
         return [self._view(n) for n in ordered]
 
     def assemble_task_context(self, project_id: str, task: str, *, token_budget: int) -> ContextPackage:
         budget = max(0, int(token_budget))
         hits = self._store.search_fts(project_id, task, limit=10)
         words = {w.lower() for w in _WORD.findall(task or "")}
-        current: list[tuple[NodeRow, str]] = []
-        old: list[tuple[NodeRow, str]] = []
+        current: list[tuple[NodeRow, str, str | None]] = []
+        proposed: list[tuple[NodeRow, str, str | None]] = []
+        old: list[tuple[NodeRow, str, str | None]] = []
         seen: set[str] = {h.id for h in hits}
 
         for h in hits:
             text = {w.lower() for w in _WORD.findall(h.title + " " + h.body)}
-            current.append((h, "matched keywords: " + ", ".join(sorted(words & text))))
+            kws = sorted(words & text)
+            current.append((h, "matched keywords: " + ", ".join(kws) if kws else "full-text match", None))
             for e in self._edges(project_id, h.id, False):
                 outgoing = e.src_id == h.id
                 other_id = e.dst_id if outgoing else e.src_id
@@ -207,34 +234,44 @@ class Retrieval:
                 n = self._node(project_id, other_id)
                 if n is None:
                     continue
-                if e.type == "SUPERSEDES" and outgoing:
-                    # h (current) supersedes n: n is shown, labeled, after all current items.
+                if e.type == "SUPERSEDES":
                     if n.status == "rejected":
                         continue
-                    seen.add(n.id)
-                    if n.status == "superseded":
-                        old.append((n, f"superseded by {h.title}"))
+                    confirmed = e.status in ("supported", "validated")
+                    if outgoing and n.status == "superseded":
+                        # h (current) supersedes n: shown, labeled, after all current items.
+                        seen.add(n.id)
+                        old.append((n, f"superseded by {h.title}", None))
+                    elif n.status == "superseded":
+                        continue
+                    elif confirmed:
+                        seen.add(n.id)
+                        reason = f"superseded by {h.title}" if outgoing else f"supersedes {h.title}"
+                        current.append((n, reason, None))
                     else:
-                        current.append((n, f"superseded by {h.title}"))
+                        seen.add(n.id)
+                        reason = (f"proposed: may be superseded by {h.title} (unconfirmed)" if outgoing
+                                  else f"proposed: may supersede {h.title} (unconfirmed)")
+                        proposed.append((n, reason, "unconfirmed_supersession"))
                     continue
                 if n.status in HIDDEN_STATUSES:
                     continue
                 seen.add(n.id)
-                if e.type == "SUPERSEDES":
-                    reason = f"supersedes {h.title}"
-                elif e.type == "SUPPORTED_BY" and outgoing:
+                if e.type == "SUPPORTED_BY" and outgoing:
                     reason = f"SUPPORTED_BY evidence of {h.title}"
                 elif outgoing:
                     reason = f"{e.type} target of {h.title}"
                 else:
                     reason = f"{e.type} source of {h.title}"
-                current.append((n, reason))
+                current.append((n, reason, None))
 
         items: list[ContextItem] = []
         total = 0
         truncated = False
-        for n, reason in current + old:
+        for n, reason, extra in current + proposed + old:
             v = self._view(n)
+            if extra:
+                v = replace(v, labels=[*v.labels, extra])
             c = _cost(v)
             if not items and c > budget:
                 v = _clip(v, budget * 4)

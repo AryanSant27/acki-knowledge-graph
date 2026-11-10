@@ -34,3 +34,36 @@ def test_no_absolute_user_paths_in_plugin_files():
         text = p.read_text(encoding="utf-8")
         for bad in ("C:\\Users","C:/Users", "/home/", "/Users/"):
             assert bad not in text, (p, bad)
+
+
+def test_hooks_json_sets_no_timeout():
+    # Plugin hook timeouts cannot raise the SessionEnd budget, so a timeout key would mislead.
+    hooks = _load("hooks/hooks.json")["hooks"]
+    assert all("timeout" not in h for e in hooks["SessionEnd"] for h in e["hooks"])
+
+
+README = PLUGIN.parent / "README.md"
+
+
+def test_readme_install_text_is_accurate():
+    text = README.read_text(encoding="utf-8")
+    assert "--plugin-dir" in text
+    assert "marketplace" not in text.lower()
+    assert "plugin cache" not in text.lower()
+    assert "claude plugin validate" in text
+    assert "1.5 s" in text and "acki ingest --all" in text
+
+
+def test_readme_documents_every_review_action():
+    text = README.read_text(encoding="utf-8")
+    review = text[text.index("## Review"):text.index("## Evaluation")]
+    for key in ("`a`", "`r`", "`e`", "`v`", "`o`", "`s`", "`q`"):
+        assert key in review, key
+
+
+def test_readme_privacy_says_scanner_is_best_effort():
+    text = README.read_text(encoding="utf-8")
+    privacy = text[text.index("## Privacy"):text.index("## Human-gate")]
+    assert "best-effort" in privacy
+    for form in (r"C:\Users\<name>", "/home/<name>", "/Users/<name>"):
+        assert form in privacy, form

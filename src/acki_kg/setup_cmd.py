@@ -41,11 +41,10 @@ def run_setup(
     else:
         out("claude CLI found on PATH.")
     out("")
-    out("Install the Claude Code plugin (SessionEnd hook + MCP server) from the repo's plugin/ folder:")
-    out("  claude --plugin-dir <path-to-repo>/plugin        (try it for one session)")
-    out("  or add the repo as a plugin marketplace/directory source and install `acki-kg`.")
+    out("Load the Claude Code plugin (SessionEnd hook + MCP server) from the repo's plugin/ folder:")
+    out("  claude --plugin-dir <path-to-repo>/plugin")
     out("The hook only queues sessions. Run `acki ingest` yourself to extract knowledge.")
     out("")
-    out("Alternatively register the MCP server directly:")
+    out("Only if the plugin's MCP server does not load, register it directly:")
     out("  claude mcp add acki-kg -- acki-mcp")
     return 0

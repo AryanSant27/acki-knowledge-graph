@@ -6,8 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "acki enqueue",
-            "timeout": 10
+            "command": "acki enqueue"
           }
         ]
       }

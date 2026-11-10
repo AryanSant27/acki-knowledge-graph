@@ -13,9 +13,11 @@ acki setup
 
 ## Install the Claude Code plugin
 
-The `plugin/` folder is a Claude Code plugin named `acki-kg`: a `SessionEnd` hook (`acki enqueue`) and a stdio MCP server (`acki-mcp`). Try it with `claude --plugin-dir <path-to-repo>/plugin`, or install it from a marketplace/directory you control. Both `acki` and `acki-mcp` must be on PATH (they are console scripts installed by `pip install`). To register only the MCP server: `claude mcp add acki-kg -- acki-mcp`.
+The `plugin/` folder is a Claude Code plugin named `acki-kg`: a `SessionEnd` hook (`acki enqueue`) and a stdio MCP server (`acki-mcp`). The supported way to load it is `claude --plugin-dir <path-to-repo>/plugin` (the flag loads the plugin for that session, so pass it each time you start Claude Code). Both `acki` and `acki-mcp` must be on PATH (they are console scripts installed by `pip install`). Only if the plugin's own `.mcp.json` server does not load, register it directly: `claude mcp add acki-kg -- acki-mcp`.
 
-Plugin format sources: structure copied from working plugins in the local Claude Code plugin cache and marketplace (`hooks.json` with `hooks.<Event>[].hooks[] {type: "command", command, timeout}`, `.mcp.json` with `mcpServers`). `SessionEnd` itself was not present in any local example, so it follows the same schema as the other events; this has not been exercised in a live Claude Code session.
+The hook format was checked against the official Claude Code docs and `claude plugin validate plugin` passes, but this project's tests have not exercised the hook in a live Claude Code session.
+
+Claude Code gives plugin `SessionEnd` hooks a 1.5 s budget, and a plugin cannot raise it, so `hooks.json` sets no `timeout`. `acki enqueue` took about 0.4 s warm on the development machine. Any session the hook misses can be recovered with `acki ingest --all`.
 
 ## How ingestion works
 
@@ -25,7 +27,17 @@ Plugin format sources: structure copied from working plugins in the local Claude
 
 ## Review
 
-`acki review` is a terminal queue for the current project: approve, reject or inspect candidate records. Records start unreviewed. Auto-approval is off by default; with `ACKI_REVIEW_ENABLED=1`, `acki ingest` runs a review pass that auto-approves only records meeting the confidence threshold.
+`acki review` walks the human review queue for the current project: records that are still `unverified`, plus records flagged by the secret scanner (`needs_human`), that you have not decided since they last needed attention. Session bookkeeping records are left out unless flagged. Each record is shown with masked text only. Actions:
+
+- `a` approve: sets `supported`. Refused on a record you already marked `validated` (press `r` or `s` instead), so a validation is never downgraded.
+- `r` reject: sets `rejected`, which hides the record from default search.
+- `e` edit: change the title and/or body (blank keeps the current text). An edit whose new text is still flagged is refused. An edit is not a decision: the record stays on screen and in the queue until you approve, reject or validate it.
+- `v` validate: sets `validated`, the highest status, which only a human can set.
+- `o` original: shows the original, unmasked turn from the transcript if the file still exists. It is never stored; the view is logged.
+- `s` skip: leaves the record undecided and in the queue.
+- `q` quit: stops the review; the current record stays in the queue.
+
+Records start unreviewed. Auto-approval is off by default; with `ACKI_REVIEW_ENABLED=1`, `acki ingest` runs a review pass that auto-approves only records meeting the confidence threshold. If the reviewer cannot be reached, the record is left unscored and retried on a later pass.
 
 ## Evaluation and calibration
 
@@ -51,6 +63,8 @@ Human labels (`correct`, `wrong`, `noise`) are the source of truth for extractio
 ## Privacy
 
 Everything is stored locally. Transcript text leaves your machine only through `claude -p` (Anthropic), after secrets are masked. Core has no publish path: nothing is published anywhere.
+
+The secret scanner is best-effort pattern matching, not a guarantee. It can miss unlabeled random tokens, passwords stated in prose, and paths containing spaces; whatever it misses is sent to `claude -p` and stored in the local database unmasked. The backstop is that nothing is published anywhere without human sign-off, and records with flagged content always go to the human review queue. "Absolute local paths" are flagged only in home-directory forms: `C:\Users\<name>` (either slash style), `/home/<name>` and `/Users/<name>` (including the git-bash `/c/Users/...` and WSL `/mnt/c/Users/...` spellings).
 
 ## Human-gate rules
 

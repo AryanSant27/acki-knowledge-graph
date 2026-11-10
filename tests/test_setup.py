@@ -53,3 +53,10 @@ def test_cli_setup_subcommand(tmp_path, monkeypatch, capsys):
     assert cli.main(["setup"]) == 0
     assert db.is_file()
     assert "acki-mcp" in capsys.readouterr().out
+
+
+def test_setup_names_only_the_supported_plugin_route(tmp_path):
+    _, text = run(make_settings(tmp_path))
+    assert "claude --plugin-dir <path-to-repo>/plugin" in text
+    assert "marketplace" not in text.lower()
+    assert "claude mcp add acki-kg -- acki-mcp" in text

@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     max_supersession_pairs: int = 5
     min_quote_chars: int = 12
     review_max_per_pass: int = 50
+    # Where Claude Code keeps transcripts (<dir>/<project>/<session_id>.jsonl); env ACKI_CLAUDE_PROJECTS_DIR.
+    claude_projects_dir: Path = Path.home() / ".claude" / "projects"
 
 
 def get_settings() -> Settings:

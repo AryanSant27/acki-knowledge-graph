@@ -27,12 +27,18 @@ from typing import Any, Literal
 from uuid import uuid4
 
 from acki_kg.quotes import normalize_for_match
+from acki_kg.scanner import scan
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
 SCHEMA_VERSION = 3
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
+HUMAN_ACTOR_PREFIX = "human:"
+# Event kinds that count as a human review decision (with a human: actor) ...
+HUMAN_REVIEW_KINDS: tuple[str, str] = ("set_status", "edit_text")
+# ... and event kinds that mean a node needs (fresh) attention after such a decision.
+ATTENTION_KINDS: tuple[str, str] = ("needs_human", "add_provenance")
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -563,6 +569,14 @@ class Store:
         ).fetchall()
         return [QueuedSession(*r) for r in rows]
 
+    def queued_session(self, session_id: str) -> QueuedSession | None:
+        r = self._conn.execute(
+            "SELECT session_id, project_id, transcript_path, state, enqueued_at FROM session_queue "
+            "WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return QueuedSession(*r) if r else None
+
     def mark_session_done(self, session_id: str, *, actor: str = "system") -> None:
         with self.transaction():
             cur = self._conn.execute(
@@ -587,12 +601,82 @@ class Store:
     # ---- review ----------------------------------------------------------
 
     def review_queue(self, project_id: str) -> list[NodeRow]:
+        """Non-rejected nodes of the project that are flagged (needs_human) or unverified, and that a
+        HUMAN has not acted on since they last needed attention.
+
+        A human review decision is an event with an actor starting ``human:`` of kind ``set_status``
+        (approve/reject/validate/any status change; set_status writes its status_history row and this
+        event atomically) or ``edit_text``. It removes the node from the queue while ``needs_human``
+        stays set. New attention (a ``needs_human`` mark or merged ``add_provenance`` evidence)
+        recorded after the last human decision puts the node back. AI/system actors never remove a
+        node. Event ids are monotonic, so "after" is exact.
+        """
         rows = self._conn.execute(
             f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' "
-            "AND (n.needs_human = 1 OR n.status = 'unverified') ORDER BY n.needs_human DESC, n.seq",
-            (project_id,),
+            "AND (n.needs_human = 1 OR n.status = 'unverified') "
+            "AND NOT EXISTS (SELECT 1 FROM events h WHERE h.record_id = n.id "
+            "  AND substr(h.actor, 1, ?) = ? AND h.kind IN (?, ?) "
+            "  AND h.id > COALESCE((SELECT MAX(a.id) FROM events a WHERE a.record_id = n.id "
+            "    AND a.kind IN (?, ?)), 0)) "
+            "ORDER BY n.needs_human DESC, n.seq",
+            (project_id, len(HUMAN_ACTOR_PREFIX), HUMAN_ACTOR_PREFIX, *HUMAN_REVIEW_KINDS, *ATTENTION_KINDS),
         ).fetchall()
         return [_node_row(r) for r in rows]
+
+    def update_node_text(
+        self, node_id: str, title: str, body: str, *, actor: str, project_id: str | None = None
+    ) -> None:
+        """Human edit of a node's title/body (the "redact" action). Only ``human:`` actors.
+
+        The new text must be non-empty and scanner-clean (secrets are never written to the DB).
+        When project_id is given, a node of another project is treated as missing. FTS is kept
+        in sync by the nodes_fts_au trigger. Status and needs_human are left unchanged.
+        """
+        if not actor.startswith(HUMAN_ACTOR_PREFIX):
+            raise PermissionError(f"only human: actors may edit node text (got {actor!r})")
+        if not title.strip() or not body.strip():
+            raise ValueError("title and body must be non-empty")
+        if scan(title) or scan(body):
+            raise ValueError("new text still contains flagged (secret/PII) content; refused")
+        with self.transaction():
+            sql = "SELECT title, body FROM nodes WHERE id = ?"
+            params: list[Any] = [node_id]
+            if project_id is not None:
+                sql += " AND project_id = ?"
+                params.append(project_id)
+            row = self._conn.execute(sql, params).fetchone()
+            if row is None:
+                raise ValueError(f"node {node_id!r} does not exist in this project")
+            self._conn.execute(
+                "UPDATE nodes SET title = ?, body = ?, updated_at = ? WHERE id = ?",
+                (title, body, _now(), node_id),
+            )
+            self._log("edit_text", node_id, actor, {
+                "old_title": row[0], "old_body": row[1], "new_title": title, "new_body": body,
+            })
+
+    def log_review_action(
+        self, record_id: str, action: str, *, actor: str, detail: dict[str, Any] | None = None
+    ) -> None:
+        """Audit a review-loop action that changes no record (skip, view original, quit).
+
+        Logged as kind ``review_action``, which never removes a node from the review queue.
+        """
+        with self.transaction():
+            exists = self._conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ? UNION ALL SELECT 1 FROM edges WHERE id = ?",
+                (record_id, record_id),
+            ).fetchone()
+            if not exists:
+                raise ValueError(f"record {record_id!r} does not exist")
+            self._log("review_action", record_id, actor, {"action": action, **(detail or {})})
+
+    def node_counts_by_status(self, project_id: str) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) FROM nodes WHERE project_id = ? GROUP BY status ORDER BY status",
+            (project_id,),
+        ).fetchall()
+        return {s: int(c) for s, c in rows}
 
     def decisions_sharing_entity(self, project_id: str, decision_id: str) -> list[NodeRow]:
         """Other non-rejected Decisions of this project that AFFECT an Entity the given Decision AFFECTS.

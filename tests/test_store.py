@@ -472,3 +472,115 @@ def test_decisions_sharing_entity_is_project_scoped_and_filtered(store):
     got = [n.id for n in store.decisions_sharing_entity("p1", new)]
     assert got == [unrelated, old2, old1]
     assert store.decisions_sharing_entity("p2", new) == []
+
+
+# ---- review queue: human action vs AI actors (Task 11) ----------------------
+
+def _queue_ids(store, project="p1"):
+    return {n.id for n in store.review_queue(project)}
+
+
+def test_human_action_removes_node_from_review_queue_but_keeps_flag(store):
+    approved = _node(store, title="Approved", needs_human=True)
+    validated = _node(store, title="Validated", needs_human=True)
+    edited = _node(store, title="Edited", needs_human=True)
+    untouched = _node(store, title="Untouched", needs_human=True)
+    plain = _node(store, title="Plain")  # unverified, unflagged
+    assert _queue_ids(store) == {approved, validated, edited, untouched, plain}
+
+    store.set_status(approved, "supported", actor="human:cli", reason="human_approved")
+    store.set_status(validated, "validated", actor="human:cli", reason="human_validated")
+    store.update_node_text(edited, "Edited title", "edited body", actor="human:cli")
+    store.set_status(plain, "unverified", actor="human:cli", reason="looked at it")
+
+    assert _queue_ids(store) == {untouched}
+    for nid in (approved, validated, edited):
+        assert store.get_node(nid).needs_human is True  # the flag itself is preserved
+
+
+def test_ai_actor_does_not_remove_node_from_review_queue(store):
+    flagged = _node(store, title="Flagged", needs_human=True)
+    plain = _node(store, title="Plain")
+    store.set_status(flagged, "supported", actor="auto:reviewer", reason="ai")
+    store.set_status(plain, "unverified", actor="system", reason="noop")
+    store.set_status(flagged, "unverified", actor="check:tests", reason="objective check is not a human review")
+    store.record_label(flagged, "correct", actor="human:cli")  # a label is not a review action
+    assert _queue_ids(store) == {flagged, plain}
+    with pytest.raises(PermissionError):
+        store.update_node_text(plain, "x", "y", actor="auto:reviewer")
+    assert _queue_ids(store) == {flagged, plain}
+
+
+def test_new_flag_or_evidence_after_human_review_requeues_node(store):
+    a = _node(store, title="A", needs_human=True)
+    b = _node(store, title="B")
+    store.set_status(a, "supported", actor="human:cli", reason="human_approved")
+    store.set_status(b, "unverified", actor="human:cli", reason="seen")
+    store.update_node_text(b, "B", "seen body", actor="human:cli")
+    assert _queue_ids(store) == set()
+    store.add_provenance(a, [Provenance("s2", "t9", "fresh evidence from a later session")])
+    store.mark_needs_human(b, reason="later flagged evidence")
+    assert _queue_ids(store) == {a, b}
+    # Project scoping: another project's human action never touches this queue.
+    other = _node(store, title="A", project="p2", needs_human=True)
+    assert _queue_ids(store, "p2") == {other}
+
+
+def test_update_node_text_requires_human_logs_event_and_updates_fts(store):
+    nid = _node(store, title="Use Redis", body="We chose redis for the cache layer")
+    for actor in ("auto:reviewer", "system", "extractor", "check:tests", "human"):
+        with pytest.raises(PermissionError):
+            store.update_node_text(nid, "x", "y", actor=actor)
+    assert store.get_node(nid).title == "Use Redis"
+
+    store.update_node_text(nid, "Use Memcached", "We chose memcached instead", actor="human:me")
+    row = store.get_node(nid)
+    assert (row.title, row.body, row.status) == ("Use Memcached", "We chose memcached instead", "unverified")
+    assert [n.id for n in store.search_fts("p1", "memcached")] == [nid]
+    assert store.search_fts("p1", "redis") == []
+    kind, rec, actor, _, detail = _events(store)[-1]
+    assert (kind, rec, actor) == ("edit_text", nid, "human:me")
+    d = json.loads(detail)
+    assert d["old_title"] == "Use Redis" and d["new_title"] == "Use Memcached"
+
+    with pytest.raises(ValueError):
+        store.update_node_text("n_nope", "x", "y", actor="human:me")
+    with pytest.raises(ValueError):  # project-scoped: wrong project never updates
+        store.update_node_text(nid, "x", "y", actor="human:me", project_id="p2")
+    assert store.get_node(nid).title == "Use Memcached"
+
+
+def test_update_node_text_refuses_flagged_text(store):
+    nid = _node(store)
+    key = "sk-ant-api03-" + "B" * 40
+    with pytest.raises(ValueError):
+        store.update_node_text(nid, "Use Redis", "the key is " + key, actor="human:me")
+    with pytest.raises(ValueError):
+        store.update_node_text(nid, "", "body", actor="human:me")
+    assert store.get_node(nid).body == "We chose redis for the cache layer"
+    dump = "\n".join(store._conn.iterdump())
+    assert key not in dump
+
+
+def test_node_counts_by_status_and_queued_session(store):
+    a = _node(store, title="A")
+    _node(store, title="B")
+    _node(store, title="C", project="p2")
+    store.set_status(a, "supported", actor="human:me", reason="ok")
+    assert store.node_counts_by_status("p1") == {"supported": 1, "unverified": 1}
+    assert store.queued_session("s9") is None
+    store.enqueue_session("p1", "s9", "/t/s9.jsonl")
+    q = store.queued_session("s9")
+    assert (q.session_id, q.project_id, q.transcript_path, q.state) == ("s9", "p1", "/t/s9.jsonl", "pending")
+    store.mark_session_done("s9")
+    assert store.queued_session("s9").state == "done"
+
+
+def test_log_review_action(store):
+    a = _node(store)
+    store.log_review_action(a, "skip", actor="human:cli")
+    kind, rec, actor, _, detail = _events(store)[-1]
+    assert (kind, rec, actor, json.loads(detail)) == ("review_action", a, "human:cli", {"action": "skip"})
+    assert a in _queue_ids(store)  # skipping is not a review decision
+    with pytest.raises(ValueError):
+        store.log_review_action("n_nope", "skip", actor="human:cli")

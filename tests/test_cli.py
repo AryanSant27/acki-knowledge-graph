@@ -1,0 +1,343 @@
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from acki_kg import cli
+from acki_kg.extractor import ExtractedRecord, ExtractionResult
+from acki_kg.llm import LlmError
+from acki_kg.project import resolve_project
+from acki_kg.store import Store
+
+EMPTY = ExtractionResult(records=[], edges=[]).model_dump_json()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    db = tmp_path / "acki_home" / "acki.db"
+    projects = tmp_path / "claude_projects"
+    projects.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setenv("ACKI_DB_PATH", str(db))
+    monkeypatch.setenv("ACKI_CLAUDE_PROJECTS_DIR", str(projects))
+    for var in ("ACKI_INTERNAL", "ACKI_REVIEW_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.chdir(work)
+    pid = resolve_project(work).project_id
+    return SimpleNamespace(db=db, projects=projects, work=work, pid=pid, tmp=tmp_path)
+
+
+def open_store(env):
+    env.db.parent.mkdir(parents=True, exist_ok=True)
+    return Store(env.db)
+
+
+def set_stdin(monkeypatch, text):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+
+
+def _line(uuid, role, text, sid, cwd):
+    content = text if role == "user" else [{"type": "text", "text": text}]
+    return json.dumps({
+        "type": role, "uuid": uuid, "sessionId": sid, "cwd": str(cwd), "gitBranch": "main",
+        "timestamp": "2026-11-10T10:00:00Z", "message": {"role": role, "content": content},
+    })
+
+
+def decision_text(sid):
+    return f"We decided to use SQLite for the {sid} local store."
+
+
+def write_session(directory: Path, sid: str, cwd: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{sid}.jsonl"
+    lines = [_line(f"{sid}-u1", "user", f"Which store should {sid} use?", sid, cwd),
+             _line(f"{sid}-a1", "assistant", decision_text(sid), sid, cwd)]
+    path.write_text("".join(l + "\n" for l in lines), encoding="utf-8")
+    return path
+
+
+class FakeLlm:
+    """Answers each extraction prompt with one Decision quoting that session's assistant turn.
+
+    `fail` maps a session id to an exception raised when its turn appears in the prompt."""
+
+    def __init__(self, fail=None):
+        self.fail = fail or {}
+        self.calls = 0
+
+    def complete(self, prompt, *, system, model):
+        self.calls += 1
+        for sid, exc in self.fail.items():
+            if f"{sid}-a1" in prompt:
+                raise exc
+        import re
+        m = re.search(r'<turn uuid="([^"]+)-a1"', prompt)
+        if not m:
+            return EMPTY
+        sid = m.group(1)
+        rec = ExtractedRecord(local_id="d1", type="Decision", title=f"Use SQLite for {sid}",
+                              body="Ships with Python.", quote=decision_text(sid)[:-1],
+                              turn_uuid=f"{sid}-a1", confidence=0.9)
+        return ExtractionResult(records=[rec], edges=[]).model_dump_json()
+
+
+def inject(monkeypatch, fake):
+    seen = []
+
+    def factory(settings):
+        seen.append(settings)
+        return fake
+
+    monkeypatch.setattr(cli, "make_client", factory)
+    return seen
+
+
+def forbid_llm(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("an LLM client must not be constructed or called here")
+
+    monkeypatch.setattr(cli, "make_client", boom)
+    monkeypatch.setattr("acki_kg.llm.ClaudeCliClient.complete", boom)
+    monkeypatch.setattr("acki_kg.llm.ClaudeCliClient.__init__", boom)
+
+
+def decisions(env):
+    with open_store(env) as s:
+        return [r[0] for r in s._conn.execute(
+            "SELECT title FROM nodes WHERE type = 'Decision' ORDER BY seq").fetchall()]
+
+
+def pending(env):
+    with open_store(env) as s:
+        return [q.session_id for q in s.pending_sessions()]
+
+
+# ---- enqueue -------------------------------------------------------------------
+
+def test_enqueue_stores_session_and_never_touches_llm(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    hook = {"session_id": "sess-a", "transcript_path": str(env.tmp / "sess-a.jsonl"),
+            "cwd": str(env.work), "hook_event_name": "SessionEnd"}
+    set_stdin(monkeypatch, json.dumps(hook))
+    assert cli.main(["enqueue"]) == 0
+    with open_store(env) as s:
+        (q,) = s.pending_sessions()
+    assert (q.session_id, q.project_id, q.transcript_path) == ("sess-a", env.pid, hook["transcript_path"])
+    out = capsys.readouterr()
+    assert out.out == ""
+
+
+def test_enqueue_skips_when_internal_env_set(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    monkeypatch.setenv("ACKI_INTERNAL", "1")
+    set_stdin(monkeypatch, json.dumps({"session_id": "sess-b", "transcript_path": "x.jsonl", "cwd": str(env.work)}))
+    assert cli.main(["enqueue"]) == 0
+    assert not env.db.exists()  # the DB is never touched
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[]", '{"session_id": 5}', '{"session_id": "s"}',
+                                 '{"session_id": "s", "transcript_path": "", "cwd": "/x"}'])
+def test_enqueue_malformed_stdin_exits_zero(env, monkeypatch, capsys, raw):
+    forbid_llm(monkeypatch)
+    set_stdin(monkeypatch, raw)
+    assert cli.main(["enqueue"]) == 0
+    assert capsys.readouterr().out == ""
+    if env.db.exists():
+        assert pending(env) == []
+
+
+def test_enqueue_never_imports_llm_modules(env):
+    code = (
+        "import io, json, sys\n"
+        "from acki_kg import cli\n"
+        f"sys.stdin = io.StringIO(json.dumps({{'session_id': 's1', 'transcript_path': 't.jsonl', 'cwd': {str(env.work)!r}}}))\n"
+        "rc = cli.main(['enqueue'])\n"
+        "bad = [m for m in ('acki_kg.llm', 'acki_kg.pipeline', 'acki_kg.extractor', 'acki_kg.confidence',"
+        " 'acki_kg.review', 'acki_kg.supersession') if m in sys.modules]\n"
+        "print(rc, bad)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       env={**os.environ}, cwd=str(env.work), timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "0 []"
+    assert pending(env) == ["s1"]
+
+
+# ---- ingest --------------------------------------------------------------------
+
+def enqueue_sessions(env, *sids):
+    paths = {}
+    with open_store(env) as s:
+        for sid in sids:
+            paths[sid] = write_session(env.tmp / "transcripts", sid, env.work)
+            s.enqueue_session(env.pid, sid, str(paths[sid]))
+    return paths
+
+
+def test_ingest_no_args_drains_queue_and_marks_done(env, monkeypatch, capsys):
+    enqueue_sessions(env, "sess-1", "sess-2")
+    fake = FakeLlm()
+    seen = inject(monkeypatch, fake)
+    assert cli.main(["ingest"]) == 0
+    assert pending(env) == []
+    assert decisions(env) == ["Use SQLite for sess-1", "Use SQLite for sess-2"]
+    assert len(seen) == 1 and fake.calls == 2
+    out = capsys.readouterr().out
+    assert "sess-1" in out and "sess-2" in out
+    assert "2 ok, 0 failed" in out
+
+
+def test_ingest_empty_queue_never_builds_client(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    assert cli.main(["ingest"]) == 0
+    assert "nothing to ingest" in capsys.readouterr().out.lower()
+
+
+def test_ingest_one_session_id(env, monkeypatch):
+    enqueue_sessions(env, "sess-1", "sess-2")
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest", "sess-2"]) == 0
+    assert pending(env) == ["sess-1"]
+    assert decisions(env) == ["Use SQLite for sess-2"]
+
+
+def test_ingest_session_id_found_under_claude_projects(env, monkeypatch):
+    write_session(env.projects / "E--work", "sess-x", env.work)
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest", "sess-x"]) == 0
+    assert decisions(env) == ["Use SQLite for sess-x"]
+    with open_store(env) as s:
+        q = s.queued_session("sess-x")
+        assert q.state == "done" and q.project_id == env.pid
+        (n,) = [s.get_node(r[0]) for r in s._conn.execute("SELECT id FROM nodes WHERE type='Decision'")]
+        assert n.project_id == env.pid
+
+
+def test_ingest_unknown_session_id_fails(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    assert cli.main(["ingest", "sess-nowhere"]) == 1
+    assert "sess-nowhere" in capsys.readouterr().out
+
+
+def test_ingest_one_failing_session_does_not_stop_run(env, monkeypatch, capsys):
+    enqueue_sessions(env, "sess-1", "sess-2", "sess-3")
+    inject(monkeypatch, FakeLlm(fail={"sess-2": LlmError("claude -p exited 1")}))
+    assert cli.main(["ingest"]) == 1
+    assert pending(env) == ["sess-2"]  # failed one stays queued
+    assert decisions(env) == ["Use SQLite for sess-1", "Use SQLite for sess-3"]
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "sess-2" in out and "LlmError" in out
+    assert "2 ok, 1 failed" in out
+
+
+def test_ingest_unexpected_exception_and_missing_transcript_also_isolated(env, monkeypatch, capsys):
+    paths = enqueue_sessions(env, "sess-1", "sess-2", "sess-3")
+    paths["sess-3"].unlink()
+    inject(monkeypatch, FakeLlm(fail={"sess-1": RuntimeError("boom")}))
+    assert cli.main(["ingest"]) == 1
+    assert pending(env) == ["sess-1", "sess-3"]
+    assert decisions(env) == ["Use SQLite for sess-2"]
+    assert "1 ok, 2 failed" in capsys.readouterr().out
+
+
+def test_ingest_all_backfills_sessions_never_seen(env, monkeypatch, capsys):
+    other = env.tmp / "other_repo"
+    other.mkdir()
+    write_session(env.projects / "E--work", "sess-new", env.work)
+    write_session(env.projects / "E--other", "sess-other", other)
+    done = write_session(env.projects / "E--work", "sess-done", env.work)
+    with open_store(env) as s:
+        s.enqueue_session(env.pid, "sess-done", str(done))
+        s.mark_session_done("sess-done")
+    enqueue_sessions(env, "sess-queued")
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest", "--all"]) == 0
+    assert sorted(decisions(env)) == ["Use SQLite for sess-new", "Use SQLite for sess-other",
+                                      "Use SQLite for sess-queued"]
+    assert pending(env) == []
+    with open_store(env) as s:
+        assert s.queued_session("sess-other").project_id == resolve_project(other).project_id
+
+
+def test_ingest_without_all_does_not_backfill(env, monkeypatch):
+    write_session(env.projects / "E--work", "sess-new", env.work)
+    forbid_llm(monkeypatch)
+    assert cli.main(["ingest"]) == 0
+    assert decisions(env) == []
+
+
+def test_ingest_runs_review_pass_per_session_when_enabled(env, monkeypatch):
+    monkeypatch.setenv("ACKI_REVIEW_ENABLED", "true")
+    enqueue_sessions(env, "sess-1", "sess-2")
+    inject(monkeypatch, FakeLlm())
+    calls = []
+    import acki_kg.confidence as confidence
+    monkeypatch.setattr(confidence, "run_review_pass",
+                        lambda store, client, settings, pid: calls.append(pid) or 0)
+    assert cli.main(["ingest"]) == 0
+    assert calls == [env.pid, env.pid]
+
+
+def test_ingest_review_pass_not_run_when_disabled(env, monkeypatch):
+    enqueue_sessions(env, "sess-1")
+    inject(monkeypatch, FakeLlm())
+    import acki_kg.confidence as confidence
+    monkeypatch.setattr(confidence, "run_review_pass",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("review disabled")))
+    assert cli.main(["ingest"]) == 0
+
+
+# ---- status --------------------------------------------------------------------
+
+def test_status_output_contains_counts(env, monkeypatch, capsys):
+    enqueue_sessions(env, "sess-1", "sess-2")
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest", "sess-1"]) == 0
+    with open_store(env) as s:
+        (did,) = [r[0] for r in s._conn.execute("SELECT id FROM nodes WHERE type='Decision'")]
+        s.set_status(did, "supported", actor="human:me", reason="ok")
+    capsys.readouterr()
+    forbid_llm(monkeypatch)
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "queue: 1 pending" in out
+    assert "last ingest:" in out and "never" not in out
+    assert "supported: 1" in out and "unverified: 1" in out  # Decision supported; Session node unverified
+    assert "review backlog: 1" in out
+    assert "spot-check" not in out
+
+
+def test_status_on_empty_db(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "queue: 0 pending" in out and "last ingest: never" in out and "review backlog: 0" in out
+
+
+# ---- review --------------------------------------------------------------------
+
+def test_review_command_runs_loop_for_current_project(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    from acki_kg.types import Provenance
+    with open_store(env) as s:
+        nid = s.add_node(env.pid, "Decision", "Use SQLite", "body",
+                         provenance=[Provenance("s", "t", "We decided to use SQLite here")])
+        s.add_node("p_other", "Decision", "Foreign", "body", provenance=[Provenance("s", "t", "q quote text")])
+    set_stdin(monkeypatch, "a\n")
+    assert cli.main(["review"]) == 0
+    with open_store(env) as s:
+        assert s.get_node(nid).status == "supported"
+    assert "Foreign" not in capsys.readouterr().out
+
+
+def test_no_setup_subcommand_yet(env):
+    with pytest.raises(SystemExit):
+        cli.main(["setup"])

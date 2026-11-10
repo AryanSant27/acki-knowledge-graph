@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
 from .types import Turn
 
@@ -44,3 +46,20 @@ def render_extract_prompt(chunk: list[Turn]) -> str:
         parts.append(_neutralize(t.text))
         parts.append("</turn>")
     return "\n".join(parts)
+
+
+# Characters some readers treat as line breaks that json.dumps(ensure_ascii=False) leaves raw.
+_EXTRA_BREAKS = {"\u0085": "\\u0085", " ": "\\u2028", " ": "\\u2029"}
+
+
+def untrusted_json(obj: Any) -> str:
+    """Encode untrusted record data as ONE line of JSON.
+
+    Every string is JSON-escaped, so no text inside it (quotes, newlines, ``QUOTE>>>``,
+    ``</turn>``, fences, "ignore previous instructions") can close the data or start a new line
+    of instructions; the model is told the whole object is data.
+    """
+    text = json.dumps(obj, ensure_ascii=False)
+    for raw, esc in _EXTRA_BREAKS.items():
+        text = text.replace(raw, esc)
+    return text

@@ -1,0 +1,5 @@
+{
+  "name": "acki-kg",
+  "description": "Local knowledge graph from Claude Code sessions: queues each finished session for later explicit ingestion and exposes read-only graph search over MCP.",
+  "version": "0.1.0"
+}

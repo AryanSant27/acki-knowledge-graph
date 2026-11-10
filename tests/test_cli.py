@@ -428,8 +428,3 @@ def test_review_command_runs_loop_for_current_project(env, monkeypatch, capsys):
     with open_store(env) as s:
         assert s.get_node(nid).status == "supported"
     assert "Foreign" not in capsys.readouterr().out
-
-
-def test_no_setup_subcommand_yet(env):
-    with pytest.raises(SystemExit):
-        cli.main(["setup"])

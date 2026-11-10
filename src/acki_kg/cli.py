@@ -1,4 +1,4 @@
-"""``acki`` command line: ingest, status, review, enqueue.
+"""``acki`` command line: ingest, status, review, enqueue, setup.
 
 Import discipline: this module imports no LLM-related module at import time. ``enqueue`` (run by
 the Claude Code ``SessionEnd`` hook) only appends to the queue and must never construct an LLM
@@ -277,6 +277,7 @@ def _parser() -> argparse.ArgumentParser:
     ing.add_argument("--all", action="store_true", help="also backfill sessions never ingested")
     sub.add_parser("status", help="queue length, last run, record counts, review backlog")
     sub.add_parser("review", help="terminal review queue for the current project")
+    sub.add_parser("setup", help="create the database and print plugin install instructions")
     sub.add_parser("enqueue", help="SessionEnd hook: queue the session from hook JSON on stdin")
     return p
 
@@ -305,6 +306,10 @@ def main(argv: list[str] | None = None) -> int:
             print("use either a session id or --all, not both")
             return 2
         return _cmd_ingest(settings, args.session_id, args.all)
+    if args.command == "setup":
+        from .setup_cmd import run_setup
+
+        return run_setup(settings)
     if args.command == "status":
         return _cmd_status(settings)
     if args.command == "review":

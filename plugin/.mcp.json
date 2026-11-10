@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "acki-kg": {
+      "command": "acki-mcp",
+      "args": []
+    }
+  }
+}

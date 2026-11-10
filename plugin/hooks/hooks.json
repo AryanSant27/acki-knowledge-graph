@@ -1,0 +1,16 @@
+{
+  "description": "Queue the finished session for acki ingestion (no LLM call, no output)",
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "acki enqueue",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

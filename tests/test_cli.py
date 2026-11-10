@@ -1,3 +1,4 @@
+import codecs
 import io
 import json
 import os
@@ -39,7 +40,7 @@ def open_store(env):
 
 
 def set_stdin(monkeypatch, text):
-    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(text.encode("utf-8")), encoding="utf-8"))
 
 
 def _line(uuid, role, text, sid, cwd):
@@ -154,11 +155,43 @@ def test_enqueue_malformed_stdin_exits_zero(env, monkeypatch, capsys, raw):
         assert pending(env) == []
 
 
+class _BytesStdin:
+    def __init__(self, data: bytes):
+        self.buffer = io.BytesIO(data)
+
+    def read(self):  # what a cp1252-decoding text stdin would yield on Windows
+        return self.buffer.getvalue().decode("cp1252", errors="replace")
+
+
+def test_enqueue_decodes_utf8_stdin(env, monkeypatch):
+    forbid_llm(monkeypatch)
+    cwd = env.tmp / "José_ü_日本"
+    cwd.mkdir()
+    tpath = str(env.tmp / "José" / ".claude" / "projects" / "x" / "sess-u.jsonl")
+    payload = json.dumps({"session_id": "sess-u", "transcript_path": tpath, "cwd": str(cwd)},
+                         ensure_ascii=False).encode("utf-8")
+    for data in (payload, codecs.BOM_UTF8 + payload):  # with and without a BOM
+        monkeypatch.setattr(sys, "stdin", _BytesStdin(data))
+        assert cli.main(["enqueue"]) == 0
+        with open_store(env) as s:
+            q = s.queued_session("sess-u")
+        assert q.transcript_path == tpath
+        assert q.project_id == resolve_project(cwd).project_id
+
+
+def test_enqueue_invalid_utf8_bytes_exit_zero(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    monkeypatch.setattr(sys, "stdin", _BytesStdin(bytes([0xFF, 0xFE]) + b"{not utf8"))
+    assert cli.main(["enqueue"]) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_enqueue_never_imports_llm_modules(env):
     code = (
         "import io, json, sys\n"
         "from acki_kg import cli\n"
-        f"sys.stdin = io.StringIO(json.dumps({{'session_id': 's1', 'transcript_path': 't.jsonl', 'cwd': {str(env.work)!r}}}))\n"
+        f"sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps({{'session_id': 's1', 'transcript_path': 't.jsonl', "
+        f"'cwd': {str(env.work)!r}}}).encode('utf-8')), encoding='utf-8')\n"
         "rc = cli.main(['enqueue'])\n"
         "bad = [m for m in ('acki_kg.llm', 'acki_kg.pipeline', 'acki_kg.extractor', 'acki_kg.confidence',"
         " 'acki_kg.review', 'acki_kg.supersession') if m in sys.modules]\n"
@@ -242,10 +275,69 @@ def test_ingest_unexpected_exception_and_missing_transcript_also_isolated(env, m
     paths = enqueue_sessions(env, "sess-1", "sess-2", "sess-3")
     paths["sess-3"].unlink()
     inject(monkeypatch, FakeLlm(fail={"sess-1": RuntimeError("boom")}))
-    assert cli.main(["ingest"]) == 1
-    assert pending(env) == ["sess-1", "sess-3"]
+    assert cli.main(["ingest"]) == 1  # sess-1 genuinely failed
+    assert pending(env) == ["sess-1"]  # sess-3 (transcript gone) is dropped, not left queued
     assert decisions(env) == ["Use SQLite for sess-2"]
-    assert "1 ok, 2 failed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 ok, 1 failed, 1 dropped (transcript gone)" in out
+
+
+def session_events(env, sid):
+    with open_store(env) as s:
+        return [(k, a, json.loads(d)) for k, a, d in s._conn.execute(
+            "SELECT kind, actor, detail FROM events WHERE record_id = ? ORDER BY id", (sid,)).fetchall()]
+
+
+def test_ingest_drops_session_whose_transcript_is_gone(env, monkeypatch, capsys):
+    paths = enqueue_sessions(env, "sess-1", "sess-gone", "sess-3")
+    paths["sess-gone"].unlink()
+    seen = inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest"]) == 0  # a dropped session is not a failure
+    assert pending(env) == []
+    with open_store(env) as s:
+        assert s.queued_session("sess-gone").state == "done"
+    assert ("session_dropped", "cli", {"reason": "transcript_missing"}) in session_events(env, "sess-gone")
+    assert decisions(env) == ["Use SQLite for sess-1", "Use SQLite for sess-3"]
+    out = capsys.readouterr().out
+    assert "sess-gone: dropped (transcript gone)" in out
+    assert "2 ok, 0 failed, 1 dropped (transcript gone)" in out
+    assert len(seen) == 1
+
+
+def test_ingest_drop_only_never_builds_client(env, monkeypatch, capsys):
+    paths = enqueue_sessions(env, "sess-gone")
+    paths["sess-gone"].unlink()
+    forbid_llm(monkeypatch)
+    assert cli.main(["ingest"]) == 0
+    assert pending(env) == []
+
+
+def test_ingest_moved_transcript_found_under_claude_projects(env, monkeypatch):
+    paths = enqueue_sessions(env, "sess-moved")
+    paths["sess-moved"].unlink()
+    moved = write_session(env.projects / "E--work", "sess-moved", env.work)
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest"]) == 0
+    assert decisions(env) == ["Use SQLite for sess-moved"]
+    assert not [e for e in session_events(env, "sess-moved") if e[0] == "session_dropped"]
+    with open_store(env) as s:
+        q = s.queued_session("sess-moved")
+        assert q.state == "done" and q.transcript_path == str(moved)
+
+
+def test_ingest_builds_client_once_even_when_factory_fails(env, monkeypatch, capsys):
+    enqueue_sessions(env, "sess-1", "sess-2", "sess-3")
+    attempts = []
+
+    def factory(settings):
+        attempts.append(settings)
+        raise LlmError("claude not found")
+
+    monkeypatch.setattr(cli, "make_client", factory)
+    assert cli.main(["ingest"]) == 1
+    assert len(attempts) == 1
+    assert pending(env) == ["sess-1", "sess-2", "sess-3"]
+    assert "0 ok, 3 failed" in capsys.readouterr().out
 
 
 def test_ingest_all_backfills_sessions_never_seen(env, monkeypatch, capsys):

@@ -54,7 +54,8 @@ def _cmd_enqueue(settings: Settings) -> int:
     if os.environ.get("ACKI_INTERNAL") == "1":
         return 0  # the extractor's own `claude -p` runs are never ingested
     try:
-        raw = sys.stdin.read()
+        # Claude Code sends UTF-8 JSON; Windows text stdin would decode it as cp1252 (mojibake paths).
+        raw = sys.stdin.buffer.read().decode("utf-8-sig")
         data = json.loads(raw) if raw.strip() else None
         if not isinstance(data, dict):
             raise ValueError("hook input is not a JSON object")
@@ -173,14 +174,33 @@ def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
     from . import confidence
     from .pipeline import ingest_session
 
+    from .reviewloop import search_claude_projects
+
     client: _CountingClient | None = None
-    ok = failed = nodes = edges = calls = 0
+    client_error: Exception | None = None  # make_client is attempted at most once per run
+    ok = failed = dropped = nodes = edges = calls = 0
     for sid in ids:
         job = _job_from_queue(store, sid)
+        if not job.transcript_path.is_file():
+            found = search_claude_projects(job.session_id, Path(settings.claude_projects_dir))
+            if found is None:
+                # Claude Code prunes old transcripts: give the session a terminal state, not a failure.
+                store.drop_session(job.session_id, reason="transcript_missing", actor=ACTOR)
+                dropped += 1
+                print(f"{sid}: dropped (transcript gone)")
+                continue
+            store.enqueue_session(job.project.project_id, job.session_id, str(found), actor=ACTOR)
+            job.transcript_path = found
         before = client.calls if client is not None else 0
         try:
             if client is None:
-                client = _CountingClient(make_client(settings))
+                if client_error is not None:
+                    raise client_error
+                try:
+                    client = _CountingClient(make_client(settings))
+                except Exception as exc:
+                    client_error = exc
+                    raise
                 before = 0
             rep = ingest_session(store, client, settings, transcript_path=job.transcript_path, project=job.project)
             approved = 0
@@ -205,7 +225,8 @@ def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
               f"rejected (no quote) {rep.rejected_no_quote}, flagged {rep.flagged_records}, "
               f"llm calls {used}{extra}")
 
-    summary = f"{ok} ok, {failed} failed; nodes +{nodes}, edges +{edges}; llm calls {calls}"
+    drop_note = f", {dropped} dropped (transcript gone)" if dropped else ""
+    summary = f"{ok} ok, {failed} failed{drop_note}; nodes +{nodes}, edges +{edges}; llm calls {calls}"
     print(f"ingest: {summary}")
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     store.set_override(LAST_INGEST_AT, now, actor=ACTOR)

@@ -577,6 +577,18 @@ class Store:
         ).fetchone()
         return QueuedSession(*r) if r else None
 
+    def drop_session(self, session_id: str, *, reason: str, actor: str = "system") -> None:
+        """Terminal state for a queued session that can never be ingested (e.g. its transcript is gone):
+        marked done and logged as a ``session_dropped`` event."""
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE session_queue SET state = 'done', done_at = ? WHERE session_id = ?",
+                (_now(), session_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"session {session_id!r} is not in the queue")
+            self._log("session_dropped", session_id, actor, {"reason": reason})
+
     def mark_session_done(self, session_id: str, *, actor: str = "system") -> None:
         with self.transaction():
             cur = self._conn.execute(

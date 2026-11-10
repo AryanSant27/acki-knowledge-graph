@@ -584,3 +584,14 @@ def test_log_review_action(store):
     assert a in _queue_ids(store)  # skipping is not a review decision
     with pytest.raises(ValueError):
         store.log_review_action("n_nope", "skip", actor="human:cli")
+
+
+def test_drop_session_marks_done_and_logs(store):
+    store.enqueue_session("p1", "s-gone", "/t/s-gone.jsonl")
+    store.drop_session("s-gone", reason="transcript_missing", actor="cli")
+    assert store.queued_session("s-gone").state == "done"
+    assert store.pending_sessions() == []
+    kinds = [(k, r, a, json.loads(d)) for k, r, a, _, d in _events(store)]
+    assert ("session_dropped", "s-gone", "cli", {"reason": "transcript_missing"}) in kinds
+    with pytest.raises(ValueError):
+        store.drop_session("s-never-queued", reason="transcript_missing", actor="cli")

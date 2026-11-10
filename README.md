@@ -27,6 +27,16 @@ Plugin format sources: structure copied from working plugins in the local Claude
 
 `acki review` is a terminal queue for the current project: approve, reject or inspect candidate records. Records start unreviewed. Auto-approval is off by default; with `ACKI_REVIEW_ENABLED=1`, `acki ingest` runs a review pass that auto-approves only records meeting the confidence threshold.
 
+## Evaluation and calibration
+
+Human labels (`correct`, `wrong`, `noise`) are the source of truth for extraction quality. All three commands use stored, masked text only and make no LLM calls.
+
+- `acki eval sample [--n 25]` prints a deterministic sample of unlabeled, scored records (half near the auto-approve threshold, the rest spread across the score range). It labels nothing.
+- `acki eval label [--n 25]` walks the sample, plus up to 5 auto-approved records due for a spot-check, and records your label per record: `c` correct, `w` wrong, `n` noise, `s` skip, `q` quit.
+- `acki eval report` prints precision over all labeled records and over auto-approved ones, the auto-approved wrong rate, and a suggested threshold (the lowest score at which at least 5 labeled records are at least 90% correct and under 3% wrong). If at least 5 auto-approved records are labeled and more than 3% are wrong, it raises the stored `auto_approve_threshold` override by 0.05 (capped at 1.0); it never lowers it.
+
+`acki status` shows "N auto-approved records due for spot-check" when there are auto-approved records you have not labeled yet.
+
 ## Settings (environment variables)
 
 | Variable | Meaning | Default |

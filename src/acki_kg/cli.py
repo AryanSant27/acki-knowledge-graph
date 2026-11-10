@@ -1,4 +1,4 @@
-"""``acki`` command line: ingest, status, review, enqueue, setup.
+"""``acki`` command line: ingest, status, review, eval, enqueue, setup.
 
 Import discipline: this module imports no LLM-related module at import time. ``enqueue`` (run by
 the Claude Code ``SessionEnd`` hook) only appends to the queue and must never construct an LLM
@@ -252,6 +252,11 @@ def _cmd_status(settings: Settings) -> int:
         detail = ", ".join(f"{s}: {c}" for s, c in counts.items()) or "none"
         print(f"records: {total} ({detail})")
         print(f"review backlog: {len(store.review_queue(pid))}")
+        from .evaluation import audit_sample
+
+        due = len(audit_sample(store, pid, n=5))
+        if due > 0:
+            print(f"{due} auto-approved records due for spot-check (run `acki eval label`)")
     return 0
 
 
@@ -267,6 +272,45 @@ def _cmd_review(settings: Settings) -> int:
     return 0
 
 
+# ---- eval ----------------------------------------------------------------------
+
+def _fmt(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}"
+
+
+def _cmd_eval(settings: Settings, args: argparse.Namespace) -> int:
+    from . import evaluation
+    from .confidence import effective_threshold
+
+    project = resolve_project(Path.cwd())
+    pid = project.project_id
+    with _open_store(settings) as store:
+        threshold = effective_threshold(store, settings)
+        if args.eval_command == "sample":
+            nodes = evaluation.sample_for_labeling(store, pid, n=args.n, threshold=threshold)
+            print(f"{len(nodes)} record(s) sampled for labeling (threshold {threshold:.2f}); nothing was labeled")
+            for i, node in enumerate(nodes, 1):
+                print(evaluation.render_node(node, i, len(nodes)))
+            return 0
+        if args.eval_command == "label":
+            nodes = evaluation.sample_for_labeling(store, pid, n=args.n, threshold=threshold)
+            seen = {n.id for n in nodes}
+            nodes += [n for n in evaluation.audit_sample(store, pid, n=5) if n.id not in seen]
+            evaluation.label_loop(store, pid, nodes, ask=input, show=print)
+            return 0
+        report = evaluation.evaluation_report(store, pid)
+        print(f"labeled: {report.labeled}")
+        print(f"precision (all labeled): {_fmt(report.precision_all)}")
+        print(f"precision (auto-approved): {_fmt(report.precision_auto_approved)}")
+        print(f"wrong rate (auto-approved): {_fmt(report.wrong_rate_auto_approved)}")
+        print(f"current threshold: {threshold:.2f}")
+        print(f"suggested threshold: {_fmt(report.suggested_threshold)}")
+        new = evaluation.tighten_threshold(store, settings, pid)
+        if new is not None:
+            print(f"audited wrong rate is above 3%: raised auto-approve threshold to {new}")
+    return 0
+
+
 # ---- entry point ---------------------------------------------------------------
 
 def _parser() -> argparse.ArgumentParser:
@@ -277,6 +321,13 @@ def _parser() -> argparse.ArgumentParser:
     ing.add_argument("--all", action="store_true", help="also backfill sessions never ingested")
     sub.add_parser("status", help="queue length, last run, record counts, review backlog")
     sub.add_parser("review", help="terminal review queue for the current project")
+    ev = sub.add_parser("eval", help="sample, label and report extraction quality")
+    evsub = ev.add_subparsers(dest="eval_command", required=True)
+    for name, text in (("sample", "print a stratified sample of records to label (labels nothing)"),
+                       ("label", "interactively label sampled and due-for-spot-check records")):
+        sp = evsub.add_parser(name, help=text)
+        sp.add_argument("--n", type=int, default=25, help="sample size (default 25)")
+    evsub.add_parser("report", help="precision report; tightens the threshold if the audit demands it")
     sub.add_parser("setup", help="create the database and print plugin install instructions")
     sub.add_parser("enqueue", help="SessionEnd hook: queue the session from hook JSON on stdin")
     return p
@@ -314,6 +365,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(settings)
     if args.command == "review":
         return _cmd_review(settings)
+    if args.command == "eval":
+        return _cmd_eval(settings, args)
     return 2  # pragma: no cover - argparse rejects unknown commands
 
 

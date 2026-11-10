@@ -734,6 +734,36 @@ class Store:
         ).fetchall()
         return {t: (int(c), int(total)) for t, c, total in rows}
 
+    def labeled_nodes(self, project_id: str) -> list[tuple[NodeRow, str]]:
+        """(node, label) for every labeled node of the project, oldest node first."""
+        rows = self._conn.execute(
+            f"SELECT {_NODE_COLS}, l.label FROM labels l JOIN nodes n ON n.id = l.record_id "
+            "WHERE n.project_id = ? ORDER BY n.seq",
+            (project_id,),
+        ).fetchall()
+        return [(_node_row(r[:-1]), r[-1]) for r in rows]
+
+    def unlabeled_scored_nodes(self, project_id: str) -> list[NodeRow]:
+        """Nodes of the project with a computed confidence and no label, oldest first."""
+        rows = self._conn.execute(
+            f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.confidence IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.record_id = n.id) ORDER BY n.seq",
+            (project_id,),
+        ).fetchall()
+        return [_node_row(r) for r in rows]
+
+    def auto_approved_node_ids(self, project_id: str) -> set[str]:
+        """Ids of project nodes whose status_history shows a transition to ``supported`` by
+        ``auto:reviewer`` with a reason starting ``auto_approved:``. History is append-only, so a
+        node stays auto-approved here even if a human changed its status later."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT n.id FROM nodes n JOIN status_history h ON h.record_id = n.id "
+            "WHERE n.project_id = ? AND h.to_status = 'supported' AND h.actor = 'auto:reviewer' "
+            "AND substr(h.reason, 1, 14) = 'auto_approved:'",
+            (project_id,),
+        ).fetchall()
+        return {r[0] for r in rows}
+
     def get_review_fingerprint(self, node_id: str) -> str | None:
         row = self._conn.execute("SELECT fingerprint FROM review_log WHERE record_id = ?", (node_id,)).fetchone()
         return row[0] if row else None

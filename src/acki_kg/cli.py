@@ -252,6 +252,7 @@ def _cmd_status(settings: Settings) -> int:
         detail = ", ".join(f"{s}: {c}" for s, c in counts.items()) or "none"
         print(f"records: {total} ({detail})")
         print(f"review backlog: {len(store.review_queue(pid))}")
+        print(f"pending relationships: {len(store.pending_edges(pid))}")
         from .evaluation import audit_sample
 
         due = len(audit_sample(store, pid, n=5))

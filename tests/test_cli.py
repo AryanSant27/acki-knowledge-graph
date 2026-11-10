@@ -429,3 +429,17 @@ def test_review_command_runs_loop_for_current_project(env, monkeypatch, capsys):
     with open_store(env) as s:
         assert s.get_node(nid).status == "supported"
     assert "Foreign" not in capsys.readouterr().out
+
+
+def test_status_prints_pending_relationships(env, monkeypatch, capsys):
+    forbid_llm(monkeypatch)
+    from acki_kg.types import Provenance
+    pv = [Provenance("s", "t", "We decided to use SQLite here")]
+    with open_store(env) as s:
+        a = s.add_node(env.pid, "Decision", "A", "body", provenance=pv)
+        b = s.add_node(env.pid, "Evidence", "B", "body", provenance=pv)
+        s.add_edge(env.pid, a, "SUPPORTED_BY", b, provenance=pv)
+        s.add_edge(env.pid, a, "MADE_IN", b, provenance=pv)  # structural: not counted
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "pending relationships: 1" in out and "review backlog: 2" in out

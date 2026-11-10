@@ -1,4 +1,4 @@
--- acki_kg schema, version 1. Applied once by Store when schema_version is absent.
+-- acki_kg schema, version 2 (v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -100,6 +100,22 @@ CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
 BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+
+-- BEFORE INSERT guards close the INSERT OR REPLACE bypass: REPLACE deletes the
+-- conflicting row without firing DELETE triggers (recursive_triggers is off).
+CREATE TRIGGER IF NOT EXISTS status_history_no_replace BEFORE INSERT ON status_history
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM status_history WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'status_history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_replace BEFORE INSERT ON events
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM events WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+
+-- Provenance is never deleted (nothing in the store is deleted).
+CREATE TRIGGER IF NOT EXISTS provenance_no_delete BEFORE DELETE ON provenance
+BEGIN SELECT RAISE(ABORT, 'provenance rows are never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS provenance_no_replace BEFORE INSERT ON provenance
+WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM provenance WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'provenance rows are never replaced'); END;
 
 -- Full-text index over node title + body (external content, kept in sync by triggers).
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(

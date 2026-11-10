@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -143,6 +143,7 @@ def _check_fts5() -> None:
 class Store:
     def __init__(self, path: Path | str) -> None:
         _check_fts5()
+        self._savepoint_seq = 0
         self._conn = sqlite3.connect(
             str(path), isolation_level=None, check_same_thread=False, timeout=5.0
         )
@@ -166,21 +167,41 @@ class Store:
         exists = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
         ).fetchone()
-        if exists and self._conn.execute("SELECT 1 FROM schema_version").fetchone():
-            return
+        if exists:
+            row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+            if row[0] is not None and row[0] >= SCHEMA_VERSION:
+                return
+        # schema.sql is idempotent (IF NOT EXISTS everywhere), so re-running it on an
+        # older database adds the objects introduced since that version.
         sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
         self._conn.executescript(
             "BEGIN IMMEDIATE;\n"
             + sql
-            + f"\nINSERT INTO schema_version(version) SELECT {SCHEMA_VERSION} "
-            "WHERE NOT EXISTS (SELECT 1 FROM schema_version);\nCOMMIT;"
+            + "\nDELETE FROM schema_version;"
+            + f"\nINSERT INTO schema_version(version) VALUES ({SCHEMA_VERSION});\nCOMMIT;"
         )
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """BEGIN IMMEDIATE ... COMMIT/ROLLBACK. Re-entrant: an inner call joins the outer one."""
+        """BEGIN IMMEDIATE ... COMMIT/ROLLBACK.
+
+        Nested use (including every public mutating method called inside an outer
+        transaction) runs in a SAVEPOINT, so a failure rolls back only the inner
+        work and the outer transaction can still commit.
+        """
         if self._conn.in_transaction:
-            yield
+            self._savepoint_seq += 1
+            name = f"sp_{self._savepoint_seq}"  # fixed identifier we generate, never user input
+            self._conn.execute(f"SAVEPOINT {name}")
+            try:
+                yield
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute(f"ROLLBACK TO {name}")
+                    self._conn.execute(f"RELEASE {name}")
+                raise
+            else:
+                self._conn.execute(f"RELEASE {name}")
             return
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -210,8 +231,14 @@ class Store:
         if not provenance:
             raise ValueError("every record needs at least one provenance entry")
         for p in provenance:
-            if not isinstance(p, Provenance) or not p.quote.strip():
-                raise ValueError("provenance entries must be Provenance with a non-empty quote")
+            if not isinstance(p, Provenance):
+                raise ValueError(f"provenance entries must be Provenance, got {type(p).__name__}")
+            for field in ("session_id", "turn_uuid", "quote"):
+                value = getattr(p, field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"provenance.{field} must be a non-empty string")
+            if p.extractor_run_id is not None and not isinstance(p.extractor_run_id, str):
+                raise ValueError("provenance.extractor_run_id must be a string or None")
 
     # ---- nodes and edges -------------------------------------------------
 

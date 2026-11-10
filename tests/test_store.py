@@ -272,3 +272,97 @@ def test_two_connections_concurrent_cursor(tmp_path):
     assert s1._conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert s1._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     s1.close(); s2.close()
+
+
+@pytest.mark.parametrize("table", ["events", "status_history"])
+def test_append_only_rejects_insert_or_replace(store, table):
+    _node(store)
+    conn = store._conn
+    before = conn.execute(f"SELECT * FROM {table} WHERE id = 1").fetchone()
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    values = list(before)
+    for i, c in enumerate(cols):
+        if c in ("actor", "reason"):
+            values[i] = "tampered"
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute(
+            f"INSERT OR REPLACE INTO {table}({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", values
+        )
+    assert conn.execute(f"SELECT * FROM {table} WHERE id = 1").fetchone() == before
+
+
+def test_provenance_never_deleted(store):
+    nid = _node(store)
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute("DELETE FROM provenance")
+    assert store.provenance_for(nid) == P
+
+
+def _boom(*a, **k):
+    raise sqlite3.OperationalError("simulated failure after the record insert")
+
+
+def test_failed_add_node_inside_outer_transaction_is_atomic(store, monkeypatch):
+    with store.transaction():
+        kept = _node(store, title="kept")
+        monkeypatch.setattr(store, "_insert_provenance", _boom)
+        with pytest.raises(sqlite3.OperationalError):
+            _node(store, title="half")
+        monkeypatch.undo()
+        kept2 = _node(store, title="kept2")
+    titles = [r[0] for r in store._conn.execute("SELECT title FROM nodes ORDER BY seq")]
+    assert titles == ["kept", "kept2"]
+    assert store._conn.execute(
+        "SELECT COUNT(*) FROM provenance WHERE record_id NOT IN (?, ?)", (kept, kept2)
+    ).fetchone()[0] == 0
+    assert [r[0] for r in _events(store)] == ["add_node", "add_node"]
+
+
+def test_failed_add_edge_inside_outer_transaction_is_atomic(store, monkeypatch):
+    a = _node(store, title="A")
+    b = _node(store, title="B")
+    with store.transaction():
+        monkeypatch.setattr(store, "_insert_provenance", _boom)
+        with pytest.raises(sqlite3.OperationalError):
+            store.add_edge("p1", a, "REFERENCES", b, provenance=P)
+        monkeypatch.undo()
+        e = store.add_edge("p1", a, "AFFECTS", b, provenance=P)
+    assert [x.id for x in store.get_edges(a)] == [e]
+    assert store._conn.execute("SELECT COUNT(*) FROM provenance WHERE record_id LIKE 'e_%'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("bad", [
+    Provenance(None, "t", "q"),
+    Provenance("s", None, "q"),
+    Provenance("s", "t", None),
+    Provenance("", "t", "q"),
+    Provenance("s", " ", "q"),
+    Provenance("s", "t", "   "),
+    Provenance(1, "t", "q"),
+    ("s", "t", "q"),
+])
+def test_invalid_provenance_rejected_before_any_write(store, bad):
+    a = _node(store, title="A")
+    b = _node(store, title="B")
+    counts = lambda: [store._conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                      for t in ("nodes", "edges", "provenance", "events", "status_history")]
+    before = counts()
+    with store.transaction():
+        with pytest.raises(ValueError):
+            store.add_node("p1", "Decision", "t", "b", provenance=[bad])
+        with pytest.raises(ValueError):
+            store.add_edge("p1", a, "AFFECTS", b, provenance=[P[0], bad])
+    assert counts() == before
+
+
+def test_v1_database_upgraded_with_new_guards(tmp_path):
+    path = tmp_path / "old.db"
+    with Store(path) as s:
+        for t in ("events_no_replace", "status_history_no_replace", "provenance_no_delete", "provenance_no_replace"):
+            s._conn.execute(f"DROP TRIGGER {t}")
+        s._conn.execute("DELETE FROM schema_version")
+        s._conn.execute("INSERT INTO schema_version VALUES (1)")
+    with Store(path) as s:
+        names = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {"events_no_replace", "status_history_no_replace", "provenance_no_delete"} <= names
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]

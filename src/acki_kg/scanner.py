@@ -100,15 +100,38 @@ _API_PREFIXED = re.compile(
     r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"
     r")|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}", _A)
 # Fallback: key-ish name, assignment, value. Value validated by _secretish.
+def _name(snake: str, camel: str, caps: str) -> str:
+    """Key-name alternation that recognises a keyword as a name component in
+    three spellings, without matching words that merely contain it:
+    * snake/plain, any case, not preceded by a letter: ``api_key``,
+      ``DB_PASSWORD``, ``"SessionToken"``, ``apiKey``;
+    * camelCase/PascalCase component: the Capitalised keyword right after a
+      letter or digit: ``githubToken``, ``stripeSecretKey``, ``DBPassword``;
+    * run-together ALL-CAPS: the upper-case keyword right after an upper-case
+      letter or digit: ``PGPASSWORD``, ``GITHUBTOKEN``.
+    Lower-case run-togethers (``tokenizer``, ``monkeypatch``) never match.
+    """
+    return (rf"(?:(?<![A-Za-z])(?i:{snake})|(?<=[A-Za-z0-9])(?:{camel})"
+            rf"|(?<=[A-Z0-9])(?:{caps}))")
+
+
+# Fallback: key-ish name, assignment, value. Value validated by _secretish.
 _API_ASSIGN = re.compile(
-    r"(?i)(?<![a-z])(?:x-api-key|api_?key|apikey|access_?key(?:_?id)?|secret_?key"
-    r"|client_?secret|(?:auth|access|refresh|api|session|private|bot)_?token"
-    r"|secret|token)(?![a-z0-9])[\"']?\s*(?::=|=>|[:=])\s*[\"']?"
+    _name(r"x-api-key|api_?key|apikey|access_?key(?:_?id)?|secret_?(?:access_?)?key"
+          r"|client_?secret|(?:auth|access|refresh|api|session|private|bot)_?token"
+          r"|secret|token",
+          r"A(?:pi|PI)Key|AccessKey(?:Id)?|Secret(?:Access)?Key|ClientSecret"
+          r"|(?:Auth|Access|Refresh|Api|API|Session|Private|Bot)?Token|Secret",
+          r"APIKEY|ACCESSKEY|SECRETKEY|SECRET|TOKEN")
+    + r"(?![A-Za-z0-9])[\"']?\s*(?::=|=>|[:=])\s*[\"']?"
     r"([A-Za-z0-9_\-+/=.~]{12,512})", _A)
 # Fallback heuristic: keyword, then a long high-entropy token later on the
 # same line (see _entropy_tokens).
-_KEYWORD = re.compile(r"(?i)(?<![a-z])(?:keys?|tokens?|secrets?|passwd|password"
-                      r"|credentials?|apikey)(?![a-z])", _A)
+_KEYWORD = re.compile(
+    _name(r"keys?|tokens?|secrets?|passwd|password|credentials?|apikey",
+          r"Keys?|Tokens?|Secrets?|Passwd|Password|Credentials?",
+          r"KEYS?|TOKENS?|SECRETS?|PASSWD|PASSWORD|CREDENTIALS?")
+    + r"(?![A-Za-z])", _A)
 _TOKEN = re.compile(r"(?<![A-Za-z0-9+/_\-=])[A-Za-z0-9+/_\-=]{24,}", _A)
 _HEX = re.compile(r"[0-9a-fA-F\-]+", _A)
 
@@ -126,10 +149,14 @@ _JWT = re.compile(r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10
                   r"\.[A-Za-z0-9_\-]{10,}", _A)
 
 # ------------------------------------------------------------------- password
-# password/passwd/passphrase/pwd followed by an assignment and a value.
+# password/passwd/passphrase/pwd/pass (snake, camelCase or run-together caps,
+# e.g. DB_PASS, dbPassword, PGPASSWORD) followed by an assignment and a value.
 # Quoted values are taken as-is; unquoted values are validated (_password_ok).
 _PASSWORD = re.compile(
-    r"(?i)(?<![a-z])(?:password|passwd|passphrase|pwd)[\"']?\s*(?P<sep>:=|=>|[:=])\s*"
+    _name(r"password|passwd|passphrase|pwd|pass",
+          r"Password|Passwd|Passphrase",
+          r"PASSWORD|PASSWD|PASSPHRASE")
+    + r"(?![A-Za-z0-9])[\"']?\s*(?P<sep>:=|=>|[:=])\s*"
     r"(?:\"(?P<dq>[^\"\r\n]{1,256})\"|'(?P<sq>[^'\r\n]{1,256})'"
     r"|(?P<bare>[^\s\"',;)}\[\]]{1,256}))", _A)
 # CLI flag with a space: --password hunter2
@@ -186,6 +213,8 @@ _PATH_TRAILING = ".,;:!?)}'\""
 _PLACEHOLDER_START = tuple("$<{%*[=(")
 _PLACEHOLDER_VALUES = {"none", "null", "nil", "true", "false", "undefined", "xxx",
                        "changeme", "redacted", "..."}
+_PASSWORD_WORDS = {"password", "passwd", "passphrase", "pwd", "pass", "secret"}
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", _A)
 _DOTTED_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", _A)
 
 
@@ -229,10 +258,15 @@ def _password_ok(m: re.Match, text: str) -> bool:
     low = v.lower()
     if len(v) < 3 or _placeholder(v) or _DOTTED_IDENT.fullmatch(v):
         return False
-    if any(w in low for w in ("pass", "pwd", "secret")):
-        return False  # password=password, password=get_password ...
-    if m.end() < len(text) and text[m.end()] == "(":
-        return False  # function call
+    if low in _PASSWORD_WORDS:
+        return False  # password=password (kwarg passing)
+    if (_IDENT.fullmatch(v) and not any(c.isdigit() for c in v)
+            and ("_" in v or any(w in low for w in ("pass", "pwd", "secret")))):
+        return False  # variable names: get_password, password_field, new_password
+    # Anything carrying digits/symbols (secret123, Passw0rd!x) is a value.
+    head = v.split("(", 1)[0]
+    if "(" in v and (_IDENT.fullmatch(head) or _DOTTED_IDENT.fullmatch(head)):
+        return False  # function call: get_password(), os.getenv("X")
     if m.group("sep") == ":" and v.isalpha():
         return False  # "Password: enter it ..." / "password: str"
     return True

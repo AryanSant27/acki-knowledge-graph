@@ -253,6 +253,50 @@ def test_never_raises_on_odd_input(text):
         assert 0 <= f.start < f.end <= len(text)
 
 
+FAKE_VAL = "Fk3" + "x9Q" * 6  # 21 chars, mixed classes, obviously fake
+
+
+@pytest.mark.parametrize("text,kind", [
+    (f'githubToken = "{FAKE_VAL}"', "api_key"),
+    (f'stripeSecretKey: "{FAKE_VAL}"', "api_key"),
+    (f'dbPassword: "{FAKE_VAL}"', "password"),
+    (f"PGPASSWORD={FAKE_VAL}", "password"),
+    (f'  "SecretAccessKey": "{FAKE_VAL}",', "api_key"),
+    (f'  "SessionToken": "{FAKE_VAL}",', "api_key"),
+    (f'DBPassword = "{FAKE_VAL}"', "password"),
+    (f"const accessToken = '{FAKE_VAL}';", "api_key"),
+])
+def test_camelcase_and_runtogether_key_names(text, kind):
+    assert covering(scan(text), text, FAKE_VAL, kind), scan(text)
+
+
+@pytest.mark.parametrize("text,secret", [
+    ("PASSWORD=secret123", "secret123"),
+    ("password=mypassword1", "mypassword1"),
+    ("DB_PASS=superpass99", "superpass99"),
+    ("password=Passw0rd!FAKE", "Passw0rd!FAKE"),
+])
+def test_bare_passwords_containing_keyword_are_masked(text, secret):
+    m = mask(text, scan(text))
+    assert secret not in m, m
+
+
+@pytest.mark.parametrize("text", [
+    "the keyword monkeypatch tokenizer splits text",
+    "tokens = tokenize(text)",
+    "password = get_password()",
+    "password=password",
+    "x = self.password",
+    "password: str",
+    "Enter your password",
+    "field = form.password_field",
+    "password=password_field",
+    "keyTokenizer = build_tokenizer(cfg)",
+])
+def test_identifier_shapes_not_flagged(text):
+    assert scan(text) == [], scan(text)
+
+
 def test_mask_tolerates_bad_flags():
     assert mask("abc", []) == "abc"
     assert mask("abc", [Flag("email", 5, 9)]) == "abc"

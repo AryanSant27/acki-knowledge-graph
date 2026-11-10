@@ -366,3 +366,40 @@ def test_v1_database_upgraded_with_new_guards(tmp_path):
         names = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {"events_no_replace", "status_history_no_replace", "provenance_no_delete"} <= names
         assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+
+
+def test_find_node_by_normalized_title_is_project_scoped(store):
+    nid = _node(store, title="Use  Redis\nfor cache")
+    assert store.find_node("p1", "Decision", "  use redis FOR CACHE ").id == nid
+    assert store.find_node("p1", "Decision", "use redis for caches") is None
+    assert store.find_node("p1", "Entity", "use redis for cache") is None
+    assert store.find_node("p2", "Decision", "use redis for cache") is None
+    assert store.find_node("p1", "Decision", "x' OR '1'='1") is None
+
+
+def test_find_edge_and_add_provenance(store):
+    a = _node(store)
+    b = _node(store, type="Entity", title="cache")
+    eid = store.add_edge("p1", a, "AFFECTS", b, provenance=P)
+    assert store.find_edge("p1", a, "AFFECTS", b).id == eid
+    assert store.find_edge("p1", b, "AFFECTS", a) is None
+    assert store.find_edge("p2", a, "AFFECTS", b) is None
+    extra = Provenance("s2", "t9", "redis again for the cache", "run-2")
+    assert store.add_provenance(a, [extra, P[0]]) == 1  # exact duplicate of an existing row is skipped
+    assert store.provenance_for(a) == [P[0], extra]
+    assert store.add_provenance(eid, [extra]) == 1
+    assert store.provenance_for(eid) == [P[0], extra]
+    with pytest.raises(ValueError):
+        store.add_provenance("n_missing", [extra])
+    with pytest.raises(ValueError):
+        store.add_provenance(a, [])
+    assert _events(store)[-1][0] == "add_provenance"
+
+
+def test_mark_needs_human(store):
+    nid = _node(store)
+    store.mark_needs_human(nid, reason="flagged evidence merged")
+    assert store.get_node(nid).needs_human is True
+    assert _events(store)[-1][:2] == ("needs_human", nid)
+    with pytest.raises(ValueError):
+        store.mark_needs_human("n_missing", reason="x")

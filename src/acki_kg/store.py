@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from acki_kg.quotes import normalize_for_match
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
 SCHEMA_VERSION = 2
@@ -388,6 +389,70 @@ class Store:
             (record_id,),
         ).fetchall()
         return [Provenance(*r) for r in rows]
+
+    def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
+        """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.
+
+        Any status matches (a rejected or superseded node stays the dedupe target, so
+        re-extraction does not resurrect it as a fresh candidate).
+        """
+        key = normalize_for_match(title)
+        rows = self._conn.execute(
+            f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.type = ? ORDER BY n.seq",
+            (project_id, type),
+        ).fetchall()
+        for r in rows:
+            if normalize_for_match(r[3]) == key:
+                return _node_row(r)
+        return None
+
+    def find_edge(self, project_id: str, src_id: str, type: EdgeType, dst_id: str) -> EdgeRow | None:
+        r = self._conn.execute(
+            f"SELECT {_EDGE_COLS} FROM edges WHERE project_id = ? AND src_id = ? AND type = ? AND dst_id = ? "
+            "ORDER BY created_at, id LIMIT 1",
+            (project_id, src_id, type, dst_id),
+        ).fetchone()
+        return _edge_row(r) if r else None
+
+    def add_provenance(self, record_id: str, provenance: list[Provenance], *, actor: str = "system") -> int:
+        """Append evidence to an existing node or edge. Exact duplicate rows are skipped.
+
+        Returns the number of rows added.
+        """
+        self._validate_provenance(provenance)
+        with self.transaction():
+            exists = self._conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ? UNION ALL SELECT 1 FROM edges WHERE id = ?",
+                (record_id, record_id),
+            ).fetchone()
+            if not exists:
+                raise ValueError(f"record {record_id!r} does not exist")
+            have = set(
+                self._conn.execute(
+                    "SELECT session_id, turn_uuid, quote, extractor_run_id FROM provenance WHERE record_id = ?",
+                    (record_id,),
+                ).fetchall()
+            )
+            new: list[Provenance] = []
+            for p in provenance:
+                key = (p.session_id, p.turn_uuid, p.quote, p.extractor_run_id)
+                if key not in have:
+                    have.add(key)
+                    new.append(p)
+            if new:
+                self._insert_provenance(record_id, new)
+                self._log("add_provenance", record_id, actor, {"provenance": len(new)})
+        return len(new)
+
+    def mark_needs_human(self, node_id: str, *, reason: str, actor: str = "system") -> None:
+        """Route a node to the human queue. There is deliberately no way to clear the flag here."""
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE nodes SET needs_human = 1, updated_at = ? WHERE id = ?", (_now(), node_id)
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"node {node_id!r} does not exist")
+            self._log("needs_human", node_id, actor, {"reason": reason})
 
     def status_history_for(self, record_id: str) -> list[StatusChange]:
         rows = self._conn.execute(

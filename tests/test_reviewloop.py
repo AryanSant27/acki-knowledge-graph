@@ -249,3 +249,62 @@ def test_approve_key_never_downgrades_validated_node(store):
     assert history(store, nid)[-1][0] == "validated"
     sc = run(store, ["a", "r"])
     assert store.get_node(nid).status == "rejected"
+
+
+# ---- relationship phase -----------------------------------------------------------------
+
+def _edge(store, src, dst, type="SUPPORTED_BY", quote="We decided to use SQLite for the local store"):
+    return store.add_edge("p1", src, type, dst, provenance=[Provenance("sess-1", "a1", quote, "run-1")],
+                          actor="extractor")
+
+
+def test_relationship_phase_runs_after_records(store):
+    a, b = node(store, "Use SQLite"), node(store, "Evidence one", quote="Benchmarks showed SQLite is fast enough")
+    e = _edge(store, a, b)
+    sc = run(store, ["a", "a", "a"])  # approve both records, then the relationship
+    assert store.get_node(a).status == "supported" and store.get_edge(e).status == "supported"
+    out = sc.out
+    assert out.index("end of review queue") < out.index("relationship")
+    assert "SUPPORTED_BY" in out and "Use SQLite" in out and "Evidence one" in out
+
+
+def test_relationship_approve_reject_skip_quit(store):
+    a, b, c, d = (node(store, f"n{i}") for i in range(4))
+    e1, e2, e3, e4 = _edge(store, a, b), _edge(store, a, c, "AFFECTS"), _edge(store, a, d, "REFERENCES"), _edge(store, b, c)
+    for nid in (a, b, c, d):
+        store.set_status(nid, "supported", actor="human:other", reason="r")  # records phase empty
+    sc = run(store, ["a", "r", "s", "q"])
+    assert store.get_edge(e1).status == "supported" and store.get_edge(e2).status == "rejected"
+    assert store.get_edge(e3).status == "unverified" and store.get_edge(e4).status == "unverified"
+    kinds = [r[0] for r in store._conn.execute("SELECT kind FROM events WHERE record_id IN (?, ?)", (e3, e4))]
+    assert "review_action" in kinds
+    assert "review stopped" in sc.out
+    hist = store._conn.execute("SELECT actor FROM status_history WHERE record_id = ? ORDER BY rowid", (e1,)).fetchall()
+    assert hist[-1][0] == "human:cli"
+
+
+def test_supersession_confirm_prompt_names_older_decision(store):
+    new, old = node(store, "Use Valkey"), node(store, "Use Redis")
+    for nid in (new, old):
+        store.set_status(nid, "supported", actor="human:other", reason="r")
+    e = _edge(store, new, old, "SUPERSEDES")
+    sc = run(store, ["a"])
+    assert "marks 'Use Redis' as superseded" in sc.out
+    assert store.get_edge(e).status == "supported" and store.get_node(old).status == "superseded"
+    assert store.get_node(new).status == "supported"
+
+
+def test_relationship_phase_skipped_when_none_pending(store):
+    node(store)
+    sc = run(store, ["a"])
+    assert "relationship" not in sc.out.lower().replace("relationships", "")
+
+
+def test_relationship_phase_does_not_print_unmasked_text(store):
+    a = node(store, "Use SQLite")
+    b = node(store, "Config", body="key [REDACTED:api_key] stored", quote="we set [REDACTED:api_key] in config")
+    store.set_status(a, "supported", actor="human:other", reason="r")
+    store.set_status(b, "supported", actor="human:other", reason="r")
+    _edge(store, a, b, quote="we set [REDACTED:api_key] in config")
+    sc = run(store, ["s"])
+    assert KEY not in sc.out and "[REDACTED:api_key]" in sc.out

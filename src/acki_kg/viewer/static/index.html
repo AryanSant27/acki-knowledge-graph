@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="acki-csrf" content="__ACKI_CSRF__">
+<meta name="acki-project" content="__ACKI_PROJECT__">
+<title>acki viewer</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="toolbar">
+  <label>Project <select id="project"></select></label>
+  <label>Show
+    <select id="filter">
+      <option value="pending">pending + neighbours</option>
+      <option value="all">all</option>
+    </select>
+  </label>
+  <label>Type <select id="type"><option value="">all types</option></select></label>
+  <label class="check"><input type="checkbox" id="history"> include rejected / superseded</label>
+  <span class="group">
+    <button id="path-why" type="button" disabled>Why chain</button>
+    <button id="path-history" type="button" disabled>Supersession history</button>
+    <button id="path-affecting" type="button" disabled>Affecting this component</button>
+    <button id="path-clear" type="button">Clear highlight</button>
+  </span>
+  <input id="search" type="search" placeholder="search records" autocomplete="off">
+  <button id="refresh" type="button">Refresh</button>
+  <button id="relayout" type="button">Re-layout</button>
+  <span id="counts"></span>
+</header>
+<div id="notice" role="status"></div>
+<main id="main">
+  <div id="cy" aria-label="knowledge graph"></div>
+  <aside id="panel" aria-live="polite">
+    <p class="muted">Click a record or a relationship.</p>
+  </aside>
+</main>
+<footer id="legend"></footer>
+<script src="/static/cytoscape.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

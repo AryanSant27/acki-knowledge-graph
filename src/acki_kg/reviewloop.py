@@ -10,10 +10,10 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from . import review_actions
 from .config import get_settings
 from .reader import read_transcript
-from .scanner import scan
-from .store import NodeRow, Store
+from .store import EdgeRow, NodeRow, Store
 
 ACTOR = "human:cli"
 GONE = "original transcript no longer available; deciding on masked text only"
@@ -91,18 +91,11 @@ def _show_original(store: Store, node: NodeRow, show: Callable[[str], None], pro
 def _edit(store: Store, project_id: str, node: NodeRow, ask: Callable[[str], str],
           show: Callable[[str], None]) -> bool:
     """Returns True if the text was changed."""
-    title = ask("new title (blank keeps current): ").strip() or node.title
-    body = ask("new body (blank keeps current): ").strip() or node.body
-    if (title, body) == (node.title, node.body):
-        show("no change")
-        return False
-    kinds = sorted({f.kind for f in scan(title) + scan(body)})
-    if kinds:
-        show(f"edit refused: new text still contains flagged content ({', '.join(kinds)}); old text kept")
-        return False
-    store.update_node_text(node.id, title, body, actor=ACTOR, project_id=project_id)
-    show("text updated")
-    return True
+    title = ask("new title (blank keeps current): ").strip() or None
+    body = ask("new body (blank keeps current): ").strip() or None
+    result = review_actions.edit_node(store, project_id, node.id, title, body, actor=ACTOR)
+    show(result.message)
+    return result.ok and result.message == "text updated"
 
 
 def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total: int, *,
@@ -113,21 +106,14 @@ def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total:
             choice = ask("action [a/r/e/v/o/s/q]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             raise _Quit from None
-        if choice == "a":
-            if node.status == "validated":  # a human validation is never downgraded by approve
-                show("already validated; press r to reject or s to skip")
-                continue
-            store.set_status(node.id, "supported", actor=ACTOR, reason="human_approved")
-            show("approved -> supported")
-            return
-        if choice == "r":
-            store.set_status(node.id, "rejected", actor=ACTOR, reason="human_rejected")
-            show("rejected")
-            return
-        if choice == "v":
-            store.set_status(node.id, "validated", actor=ACTOR, reason="human_validated")
-            show("validated")
-            return
+        if choice in ("a", "r", "v"):
+            decide = {"a": review_actions.approve_node, "r": review_actions.reject_node,
+                      "v": review_actions.validate_node}[choice]
+            result = decide(store, project_id, node.id, actor=ACTOR)
+            show(result.message)
+            if result.ok:
+                return
+            continue
         if choice == "e":
             try:
                 changed = _edit(store, project_id, node, ask, show)
@@ -151,6 +137,57 @@ def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total:
         show(HELP)
 
 
+EDGE_HELP = "actions: [a]pprove  [r]eject  [s]kip  [q]uit"
+
+
+def _render_edge(store: Store, edge: EdgeRow, index: int, total: int) -> str:
+    src, dst = store.get_node(edge.src_id), store.get_node(edge.dst_id)
+    s_txt = f"[{src.type}] {src.title}" if src else edge.src_id
+    d_txt = f"[{dst.type}] {dst.title}" if dst else edge.dst_id
+    lines = [f"--- [{index}/{total}] relationship {edge.id}: {edge.type}", f"from: {s_txt}", f"to:   {d_txt}"]
+    for p in store.provenance_for(edge.id):
+        lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}]')
+    if edge.type == "SUPERSEDES" and dst is not None:
+        lines.append(f"approving confirms the supersession: it marks '{dst.title}' as superseded")
+    return "\n".join(lines)
+
+
+def _review_edges(store: Store, project_id: str, edges: list[EdgeRow], *, ask: Callable[[str], str],
+                  show: Callable[[str], None]) -> None:
+    show(f"{len(edges)} relationship(s) to review. {EDGE_HELP}")
+    for i, listed in enumerate(edges, 1):
+        edge = store.get_edge(listed.id)
+        if edge is None or edge.project_id != project_id or edge.status != "unverified":
+            continue
+        show(_render_edge(store, edge, i, len(edges)))
+        while True:
+            try:
+                choice = ask("action [a/r/s/q]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                show("review stopped")
+                return
+            if choice in ("a", "r"):
+                if choice == "r":
+                    result = review_actions.reject_edge(store, project_id, edge.id, actor=ACTOR)
+                elif edge.type == "SUPERSEDES":
+                    result = review_actions.confirm_supersession(store, project_id, edge.id, actor=ACTOR)
+                else:
+                    result = review_actions.approve_edge(store, project_id, edge.id, actor=ACTOR)
+                show(result.message)
+                if result.ok:
+                    break
+                continue
+            if choice == "s":
+                store.log_review_action(edge.id, "skip", actor=ACTOR)
+                break
+            if choice == "q":
+                store.log_review_action(edge.id, "quit", actor=ACTOR)
+                show("review stopped")
+                return
+            show(EDGE_HELP)
+    show("end of relationship review")
+
+
 def review_loop(
     store: Store,
     project_id: str,
@@ -160,17 +197,21 @@ def review_loop(
     projects_dir: Path | None = None,
 ) -> None:
     queue = store.review_queue(project_id)
-    if not queue:
+    edges = store.pending_edges(project_id)
+    if not queue and not edges:
         show("review queue is empty; nothing to review")
         return
-    show(f"{len(queue)} record(s) to review. {HELP}")
-    for i, node in enumerate(queue, 1):
-        current = store.get_node(node.id)
-        if current is None or current.project_id != project_id:
-            continue
-        try:
-            _review_one(store, project_id, current, i, len(queue), ask=ask, show=show, projects_dir=projects_dir)
-        except _Quit:
-            show("review stopped")
-            return
-    show("end of review queue")
+    if queue:
+        show(f"{len(queue)} record(s) to review. {HELP}")
+        for i, node in enumerate(queue, 1):
+            current = store.get_node(node.id)
+            if current is None or current.project_id != project_id:
+                continue
+            try:
+                _review_one(store, project_id, current, i, len(queue), ask=ask, show=show, projects_dir=projects_dir)
+            except _Quit:
+                show("review stopped")
+                return
+        show("end of review queue")
+    if edges:
+        _review_edges(store, project_id, store.pending_edges(project_id), ask=ask, show=show)

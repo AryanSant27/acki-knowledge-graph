@@ -108,6 +108,23 @@ def _job_from_queue(store: Store, session_id: str) -> _Job:
     return _Job(q.session_id, Project(q.project_id, path.parent, q.project_id), path)
 
 
+def _record_project(store: Store, job: _Job) -> None:
+    """Remember the readable name and root of the session's project (id stays the queued one).
+
+    The queue row carries only the project id; the transcript records the session's cwd, from which
+    the real name and root come. A transcript without a usable cwd just leaves the id unnamed."""
+    from .reader import read_session_meta
+
+    try:
+        meta = read_session_meta(job.transcript_path)
+        real = resolve_project(meta.cwd) if meta.cwd else None
+    except Exception as exc:  # noqa: BLE001 - naming a project must never fail an ingest
+        log.warning("could not resolve project name for %s (%s)", job.session_id, type(exc).__name__)
+        return
+    if real is not None:
+        store.upsert_project(job.project.project_id, real.name, str(real.root))
+
+
 def _enqueue_found(store: Store, path: Path) -> str:
     sid, project = _project_for_transcript(path)
     store.enqueue_session(project.project_id, sid, str(path), actor=ACTOR)
@@ -191,6 +208,7 @@ def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
                 continue
             store.enqueue_session(job.project.project_id, job.session_id, str(found), actor=ACTOR)
             job.transcript_path = found
+        _record_project(store, job)
         before = client.calls if client is not None else 0
         try:
             if client is None:
@@ -240,6 +258,7 @@ def _cmd_status(settings: Settings) -> int:
     project = resolve_project(Path.cwd())
     with _open_store(settings) as store:
         pid = project.project_id
+        store.upsert_project(pid, project.name, str(project.root))
         print(f"project: {project.name} ({pid})")
         print(f"queue: {len(store.pending_sessions())} pending session(s)")
         at = store.get_override(LAST_INGEST_AT)
@@ -252,6 +271,7 @@ def _cmd_status(settings: Settings) -> int:
         detail = ", ".join(f"{s}: {c}" for s, c in counts.items()) or "none"
         print(f"records: {total} ({detail})")
         print(f"review backlog: {len(store.review_queue(pid))}")
+        print(f"pending relationships: {len(store.pending_edges(pid))}")
         from .evaluation import audit_sample
 
         due = len(audit_sample(store, pid, n=5))
@@ -336,6 +356,10 @@ def _parser() -> argparse.ArgumentParser:
         sp = evsub.add_parser(name, help=text)
         sp.add_argument("--n", type=int, default=25, help="sample size (default 25)")
     evsub.add_parser("report", help="precision report; tightens the threshold if the audit demands it")
+    vw = sub.add_parser("view", help="open the local graph viewer in your browser")
+    vw.add_argument("--port", type=int, default=None, help="port to listen on (default: a free one)")
+    vw.add_argument("--no-open", action="store_true", help="do not open the browser")
+    vw.add_argument("--idle-timeout", type=int, default=60, help="stop after N idle minutes (0 = never; default 60)")
     sub.add_parser("setup", help="create the database and print plugin install instructions")
     sub.add_parser("enqueue", help="SessionEnd hook: queue the session from hook JSON on stdin")
     return p
@@ -360,6 +384,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         return _cmd_enqueue(settings)
     settings = get_settings()
+    if args.command == "view":
+        from .viewer.server import run_view
+
+        return run_view(settings, port=args.port, open_browser=not args.no_open, idle_timeout_min=args.idle_timeout)
     if args.command == "ingest":
         if args.session_id and args.all:
             print("use either a session id or --all, not both")

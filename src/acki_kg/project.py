@@ -29,6 +29,7 @@ def _git_root(cwd: Path) -> Path | None:
     if r.returncode != 0 or not out:
         return None
     common = Path(out)
+    # A bare repo or a non-".git" git dir falls back to cwd (returns None).
     return common.parent if common.name == ".git" else None
 
 
@@ -37,5 +38,5 @@ def resolve_project(cwd: str | Path, override: str | None = None) -> Project:
     root = _git_root(cwd_p) if cwd_p.is_dir() else None
     if root is None:
         root = cwd_p
-    pid = "p_" + hashlib.sha256(normalize_path(root).encode()).hexdigest()[:16]
+    pid = "p_" + hashlib.sha256(normalize_path(root).encode("utf-8")).hexdigest()[:16]
     return Project(project_id=pid, root=root, name=override or root.name)

@@ -20,7 +20,7 @@ def make_repo(path):
 
 
 def test_normalize_path_windows_forms():
-    assert normalize_path("C:\Repo\\") == normalize_path("c:/repo")
+    assert normalize_path("C:\\Repo\\") == normalize_path("c:/repo")
 
 
 def test_project_id_stable_and_prefixed(tmp_path):

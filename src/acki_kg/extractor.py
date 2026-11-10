@@ -9,35 +9,44 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .llm import LlmClient
 from .prompts import EXTRACT_SYSTEM, render_extract_prompt
-from .types import EdgeType, Turn
+from .types import Turn
 
 
 class ExtractionError(Exception):
     pass
 
 
-class ExtractedRecord(BaseModel):
+class _Evidenced(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    local_id: str
+
+    @field_validator("quote", check_fields=False)
+    @classmethod
+    def _quote_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("quote must not be blank")
+        return v
+
+
+class ExtractedRecord(_Evidenced):
+    local_id: str = Field(min_length=1)
     type: Literal["Decision", "Observation", "Alternative", "Evidence", "Artifact", "Entity", "Task"]
     title: str
     body: str
-    quote: str
-    turn_uuid: str
+    quote: str = Field(min_length=1)
+    turn_uuid: str = Field(min_length=1)
     confidence: float = Field(ge=0, le=1)
 
 
-class ExtractedEdge(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    src_local_id: str
-    type: EdgeType
-    dst_local_id: str
-    quote: str
-    turn_uuid: str
+class ExtractedEdge(_Evidenced):
+    src_local_id: str = Field(min_length=1)
+    type: Literal["CONSIDERED", "SUPPORTED_BY", "AFFECTS", "IMPLEMENTED_IN", "SUPERSEDES", "REFERENCES"]
+    dst_local_id: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+    turn_uuid: str = Field(min_length=1)
 
 
 class ExtractionResult(BaseModel):
@@ -93,13 +102,25 @@ _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 def _parse(raw: str) -> ExtractionResult:
     text = raw.strip()
+    candidates = [text]
     m = _FENCE.search(text)
     if m:
-        text = m.group(1).strip()
-    return ExtractionResult.model_validate(json.loads(text))
+        candidates.append(m.group(1).strip())
+    a, b = text.find("{"), text.rfind("}")
+    if 0 <= a < b:
+        candidates.append(text[a : b + 1])
+    err: Exception | None = None
+    for c in candidates:
+        try:
+            return ExtractionResult.model_validate(json.loads(c))
+        except (json.JSONDecodeError, ValidationError) as e:
+            err = err or e
+    raise err  # type: ignore[misc]
 
 
 def extract_chunk(client: LlmClient, chunk: list[Turn], model: str) -> ExtractionResult:
+    if not chunk:
+        return ExtractionResult(records=[], edges=[])
     prompt = render_extract_prompt(chunk)
     last: Exception | None = None
     for _ in range(2):

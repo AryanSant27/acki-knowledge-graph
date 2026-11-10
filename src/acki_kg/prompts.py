@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from .types import Turn
 
 EXTRACT_SYSTEM = """You extract a decision knowledge graph from a software-engineering conversation transcript.
@@ -27,7 +29,8 @@ Use empty lists if nothing qualifies."""
 
 def _neutralize(text: str) -> str:
     # Prevent a transcript from closing or opening turn delimiters.
-    return text.replace("</turn>", "<\\/turn>").replace("<turn ", "<\\turn ")
+    text = re.sub(r"<\s*/\s*turn\b", r"<\\/turn", text, flags=re.IGNORECASE)
+    return re.sub(r"<\s*turn\b", r"<\\turn", text, flags=re.IGNORECASE)
 
 
 def render_extract_prompt(chunk: list[Turn]) -> str:
@@ -37,7 +40,7 @@ def render_extract_prompt(chunk: list[Turn]) -> str:
         "",
     ]
     for t in chunk:
-        parts.append(f'<turn uuid="{t.uuid}" role="{t.role}">')
+        parts.append(f'<turn uuid="{re.sub(r"[^A-Za-z0-9_.:-]", "", t.uuid)}" role="{t.role}">')
         parts.append(_neutralize(t.text))
         parts.append("</turn>")
     return "\n".join(parts)

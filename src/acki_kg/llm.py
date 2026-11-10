@@ -28,6 +28,12 @@ class ClaudeCliClient:
       --tools ""                disables all built-in tools
       --no-session-persistence  do not save the session to disk
       --output-format json      single machine-readable result object
+
+    Windows shim handling: `claude` often resolves to an npm `claude.CMD`/`.BAT` shim, so the
+    subprocess goes through cmd.exe, which mangles multi-line args containing quotes, < > | %.
+    For such shims we omit --system-prompt and send "system + separator + user prompt"
+    together on stdin, so no special-character argument reaches argv. `.exe` behavior is
+    unchanged (system prompt via --system-prompt, user prompt on stdin).
     """
 
     def __init__(
@@ -48,18 +54,19 @@ class ClaudeCliClient:
         return exe
 
     def complete(self, prompt: str, *, system: str, model: str) -> str:
-        cmd = [
-            self._find(), "-p",
-            "--model", model,
-            "--system-prompt", system,
-            "--tools", "",
-            "--no-session-persistence",
-            "--output-format", "json",
-        ]
+        exe = self._find()
+        cmd = [exe, "-p", "--model", model]
+        stdin = prompt
+        if exe.lower().endswith((".cmd", ".bat")):
+            sep = "\n\n=== END OF INSTRUCTIONS; INPUT FOLLOWS ===\n\n"
+            stdin = system + sep + prompt
+        else:
+            cmd += ["--system-prompt", system]
+        cmd += ["--tools", "", "--no-session-persistence", "--output-format", "json"]
         env = {**os.environ, "ACKI_INTERNAL": "1"}
         try:
             proc = self._runner(
-                cmd, input=prompt, env=env, capture_output=True, text=True,
+                cmd, input=stdin, env=env, capture_output=True, text=True,
                 encoding="utf-8", timeout=self._timeout,
             )
         except subprocess.TimeoutExpired as e:

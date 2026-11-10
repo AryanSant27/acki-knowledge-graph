@@ -443,3 +443,61 @@ def test_status_prints_pending_relationships(env, monkeypatch, capsys):
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
     assert "pending relationships: 1" in out and "review backlog: 2" in out
+
+
+# ---- project names -------------------------------------------------------------------
+
+def test_ingest_records_project_name_and_root(env, monkeypatch):
+    enqueue_sessions(env, "sess-1")
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest"]) == 0
+    with open_store(env) as s:
+        (row,) = [p for p in s.list_projects() if p.project_id == env.pid]
+    assert row.name == env.work.name
+    assert Path(row.root) == env.work
+
+
+def test_queued_session_project_resolved_from_transcript_cwd(env, monkeypatch):
+    # The queue row carries only a project id; the real name must come from the transcript's cwd.
+    other = env.tmp / "other-repo"
+    other.mkdir()
+    other_pid = resolve_project(other).project_id
+    path = write_session(env.tmp / "transcripts", "sess-9", other)
+    with open_store(env) as s:
+        s.enqueue_session(other_pid, "sess-9", str(path))
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest"]) == 0
+    with open_store(env) as s:
+        names = {p.project_id: p.name for p in s.list_projects()}
+        assert names[other_pid] == "other-repo"
+        assert s.get_cursor("sess-9") != 0  # ingested under the queued project id, unchanged
+
+
+def test_ingest_missing_cwd_falls_back_without_error(env, monkeypatch):
+    gone = env.tmp / "deleted-folder"  # never created
+    path = write_session(env.tmp / "transcripts", "sess-8", gone)
+    gone_pid = resolve_project(gone).project_id
+    with open_store(env) as s:
+        s.enqueue_session(gone_pid, "sess-8", str(path))
+    inject(monkeypatch, FakeLlm())
+    assert cli.main(["ingest"]) == 0
+    with open_store(env) as s:
+        assert s.get_cursor("sess-8") != 0
+        assert {p.project_id for p in s.list_projects()} == {gone_pid}
+
+
+def test_status_upserts_current_project(env, capsys):
+    assert cli.main(["status"]) == 0
+    with open_store(env) as s:
+        (row,) = s.list_projects()
+    assert row.project_id == env.pid and row.name == env.work.name
+
+
+def test_enqueue_does_not_write_projects(env, monkeypatch):
+    forbid_llm(monkeypatch)
+    payload = json.dumps({"session_id": "s1", "transcript_path": str(env.tmp / "t.jsonl"), "cwd": str(env.work)})
+    set_stdin(monkeypatch, payload)
+    assert cli.main(["enqueue"]) == 0
+    with open_store(env) as s:
+        assert s.list_projects() == []
+        assert len(s.pending_sessions()) == 1

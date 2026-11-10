@@ -108,6 +108,23 @@ def _job_from_queue(store: Store, session_id: str) -> _Job:
     return _Job(q.session_id, Project(q.project_id, path.parent, q.project_id), path)
 
 
+def _record_project(store: Store, job: _Job) -> None:
+    """Remember the readable name and root of the session's project (id stays the queued one).
+
+    The queue row carries only the project id; the transcript records the session's cwd, from which
+    the real name and root come. A transcript without a usable cwd just leaves the id unnamed."""
+    from .reader import read_session_meta
+
+    try:
+        meta = read_session_meta(job.transcript_path)
+        real = resolve_project(meta.cwd) if meta.cwd else None
+    except Exception as exc:  # noqa: BLE001 - naming a project must never fail an ingest
+        log.warning("could not resolve project name for %s (%s)", job.session_id, type(exc).__name__)
+        return
+    if real is not None:
+        store.upsert_project(job.project.project_id, real.name, str(real.root))
+
+
 def _enqueue_found(store: Store, path: Path) -> str:
     sid, project = _project_for_transcript(path)
     store.enqueue_session(project.project_id, sid, str(path), actor=ACTOR)
@@ -191,6 +208,7 @@ def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
                 continue
             store.enqueue_session(job.project.project_id, job.session_id, str(found), actor=ACTOR)
             job.transcript_path = found
+        _record_project(store, job)
         before = client.calls if client is not None else 0
         try:
             if client is None:
@@ -240,6 +258,7 @@ def _cmd_status(settings: Settings) -> int:
     project = resolve_project(Path.cwd())
     with _open_store(settings) as store:
         pid = project.project_id
+        store.upsert_project(pid, project.name, str(project.root))
         print(f"project: {project.name} ({pid})")
         print(f"queue: {len(store.pending_sessions())} pending session(s)")
         at = store.get_override(LAST_INGEST_AT)

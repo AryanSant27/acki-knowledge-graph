@@ -63,7 +63,12 @@
   /* ---- graph ---- */
   function nodeLabel(n) {
     var t = n.title.length > 38 ? n.title.slice(0, 37) + "…" : n.title;
-    return (n.needs_human ? "⚑ " : "") + t + (n.status === "validated" ? " ✓" : "");
+    var c = typeof n.confidence === "number" ? " · " + Math.round(n.confidence * 100) + "%" : "";
+    return (n.needs_human ? "⚑ " : "") + t + (n.status === "validated" ? " ✓" : "") + c;
+  }
+
+  function confidenceText(c) {
+    return typeof c === "number" ? "AI review confidence: " + Math.round(c * 100) + "%" : "AI review confidence: not scored yet";
   }
 
   function initCy() {
@@ -94,7 +99,10 @@
     cy.on("tap", function (ev) { if (ev.target === cy) { state.selected = null; state.kind = null; showEmpty(); } });
   }
 
-  function layout() { cy.layout({ name: "cose", animate: false, nodeDimensionsIncludeLabels: true }).run(); }
+  function layout(keep) {
+    // keep=true: existing nodes stay where they are (cose starts from current positions)
+    cy.layout({ name: "cose", animate: false, nodeDimensionsIncludeLabels: true, randomize: !keep, fit: !keep }).run();
+  }
 
   function loadGraph() {
     if (!state.project) { notice("No project yet: run `acki ingest`, then press Refresh."); return Promise.resolve(); }
@@ -114,9 +122,17 @@
             els.push({ group: "edges", data: { id: e.id, source: e.src, target: e.dst, type: e.type, status: e.status, pending: e.pending } });
           }
         });
+        var sameView = state.viewKey === state.project + "|" + state.filter + "|" + state.history + "|" + state.type;
+        var old = {};
+        if (sameView) { cy.nodes().forEach(function (n) { old[n.id()] = { x: n.position("x"), y: n.position("y") }; }); }
         cy.elements().remove();
         cy.add(els);
-        layout();
+        var known = 0, fresh = 0;
+        cy.nodes().forEach(function (n) {
+          if (old[n.id()]) { n.position(old[n.id()]); known++; } else { fresh++; }
+        });
+        state.viewKey = state.project + "|" + state.filter + "|" + state.history + "|" + state.type;
+        if (!known) { layout(false); } else if (fresh) { layout(true); }
         $("counts").textContent = "Pending: " + data.pending_records + " records, " + data.pending_relationships + " relationships";
         notice(data.truncated ? "Showing " + data.shown_nodes + " of " + data.total_nodes + " records; narrow with the filters or search." : "");
         if (data.nodes.length === 0) { notice(state.filter === "pending" ? "Nothing is pending. Switch Show to \"all\" to see the whole graph." : "This project has no records yet."); }
@@ -215,6 +231,7 @@
     p.appendChild(el("div", {}, tags));
     p.appendChild(el("h2", { text: r.title }));
     if (r.flag_note) { p.appendChild(el("div", { cls: "warn", text: r.flag_note })); }
+    p.appendChild(el("div", { cls: "meta", text: confidenceText(r.confidence) }));
     p.appendChild(el("div", { cls: "body", text: r.body }));
     p.appendChild(el("h3", { text: "Source quotes (masked)" }));
     quotes(r.provenance).forEach(function (q) { p.appendChild(q); });
@@ -329,7 +346,7 @@
     $("type").addEventListener("change", function (ev) { state.type = ev.target.value; loadGraph().catch(fail); });
     $("history").addEventListener("change", function (ev) { state.history = ev.target.checked; loadGraph().catch(fail); });
     $("refresh").addEventListener("click", function () { loadProjects().then(loadGraph).then(reselect).catch(fail); });
-    $("relayout").addEventListener("click", layout);
+    $("relayout").addEventListener("click", function () { layout(false); });
     $("path-why").addEventListener("click", function () { highlight("why"); });
     $("path-history").addEventListener("click", function () { highlight("history"); });
     $("path-affecting").addEventListener("click", function () { highlight("affecting"); });

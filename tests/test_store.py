@@ -403,3 +403,26 @@ def test_mark_needs_human(store):
     assert _events(store)[-1][:2] == ("needs_human", nid)
     with pytest.raises(ValueError):
         store.mark_needs_human("n_missing", reason="x")
+
+
+def test_label_counts_by_type_is_project_scoped(store):
+    a = _node(store, title="A")
+    b = _node(store, title="B")
+    c = _node(store, title="C", type="Observation")
+    other = _node(store, title="Z", project="p2")
+    store.record_label(a, "correct")
+    store.record_label(b, "wrong")
+    store.record_label(c, "noise")
+    store.record_label(other, "correct")
+    assert store.label_counts_by_type("p1") == {"Decision": (1, 2), "Observation": (0, 1)}
+    assert store.label_counts_by_type("nope") == {}
+
+
+def test_set_confidence(store):
+    a = _node(store)
+    store.set_confidence(a, 0.9)
+    assert store.get_node(a).confidence == 0.9
+    with pytest.raises(ValueError):
+        store.set_confidence(a, 1.5)
+    with pytest.raises(ValueError):
+        store.set_confidence("n_nope", 0.5)

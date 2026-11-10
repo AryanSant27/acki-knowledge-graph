@@ -22,6 +22,7 @@ from .extractor import chunk_turns, extract_chunk
 from .llm import LlmClient
 from .project import Project
 from .quotes import normalize_for_match, validate_quote
+from .review import signals_for
 from .reader import read_session_meta, read_transcript
 from .scanner import mask, scan
 from .store import Store
@@ -235,6 +236,12 @@ def ingest_session(
                 store.add_provenance(existing.id, [rec.provenance], actor=ACTOR)
                 if rec.needs_human and not existing.needs_human:
                     store.mark_needs_human(existing.id, reason="merged evidence from a flagged turn", actor=ACTOR)
+            confirmed, corroborating = signals_for(rec.title, rec.provenance.turn_uuid, masked_turns)
+            prior = store.get_node(rec.node_id)
+            if prior is not None:  # merged evidence only ever adds signal
+                confirmed = confirmed or prior.confirmed_in_session
+                corroborating = max(corroborating, prior.corroborating_turns)
+            store.set_signals(rec.node_id, confirmed, corroborating, actor=ACTOR)
             if rec.needs_human:
                 report.flagged_records += 1
             report.edges_created += _upsert_edge(store, pid, rec.node_id, "MADE_IN", session_node, rec.provenance)

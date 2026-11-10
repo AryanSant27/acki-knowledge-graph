@@ -365,6 +365,17 @@ class Store:
                 raise ValueError(f"node {node_id!r} does not exist")
             self._log("set_signals", node_id, actor, {"confirmed": bool(confirmed), "corroborating": int(corroborating)})
 
+    def set_confidence(self, node_id: str, confidence: float, *, actor: str = "system") -> None:
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("confidence must be within [0, 1]")
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE nodes SET confidence = ?, updated_at = ? WHERE id = ?", (confidence, _now(), node_id)
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"node {node_id!r} does not exist")
+            self._log("set_confidence", node_id, actor, {"confidence": confidence})
+
     def get_node(self, node_id: str) -> NodeRow | None:
         r = self._conn.execute(f"SELECT {_NODE_COLS} FROM nodes n WHERE n.id = ?", (node_id,)).fetchone()
         return _node_row(r) if r else None
@@ -601,6 +612,15 @@ class Store:
                 (record_id, label, _now()),
             )
             self._log("label", record_id, actor, {"label": label})
+
+    def label_counts_by_type(self, project_id: str) -> dict[str, tuple[int, int]]:
+        """Per node type in the project: (labeled 'correct' count, total labeled count). Node labels only."""
+        rows = self._conn.execute(
+            "SELECT n.type, SUM(CASE WHEN l.label = 'correct' THEN 1 ELSE 0 END), COUNT(*) "
+            "FROM labels l JOIN nodes n ON n.id = l.record_id WHERE n.project_id = ? GROUP BY n.type",
+            (project_id,),
+        ).fetchall()
+        return {t: (int(c), int(total)) for t, c, total in rows}
 
     # ---- settings overrides ---------------------------------------------
 

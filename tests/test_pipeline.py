@@ -366,3 +366,23 @@ def test_new_turns_only_processed_on_second_run(store, settings, tmp_path, proje
     assert len(nodes(store, "Session")) == 1
     (made_in,) = [e for e in store.get_edges(dec[0], direction="out") if e.type == "MADE_IN"]
     assert [pv.turn_uuid for pv in store.provenance_for(made_in.id)] == ["a1", "a3"]
+
+
+def test_signals_stored_for_new_and_merged_nodes(store, settings, tmp_path, project):
+    lines = base_lines()
+    lines[3] = line("u2", "user", "Yes, go with SQLite.")
+    path = write_transcript(tmp_path / f"{SID}.jsonl", lines)
+    run(store, FakeLlm([GOOD]), settings, path, project)
+    dec = store.find_node("p_test", "Decision", "Use SQLite for local store")
+    assert dec.confirmed_in_session is True  # next user turn after a1 confirms
+    assert dec.corroborating_turns == 1  # u1 shares >= 60% of the title words
+    alt = store.find_node("p_test", "Alternative", "Postgres")
+    assert alt.confirmed_in_session is True and alt.corroborating_turns == 1  # u1 mentions postgres
+
+    # Merging later evidence never lowers a signal.
+    write_transcript(path, [line("u3", "user", "unrelated"), line("a3", "assistant", A1)], append=True)
+    again = result([R("d1", "Decision", "Use SQLite for local store",
+                      "We decided to use SQLite for the local store", "a3")])
+    run(store, FakeLlm([again]), settings, path, project)
+    merged = store.get_node(dec.id)
+    assert merged.confirmed_in_session is True and merged.corroborating_turns >= 1

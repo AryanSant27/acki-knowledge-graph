@@ -1,0 +1,84 @@
+import pytest
+
+from acki_kg.review import REVIEW_SYSTEM, Verdict, detect_confirmation, review_candidate, signals_for
+from acki_kg.types import Turn
+
+
+class Fake:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def complete(self, prompt, *, system, model):
+        self.calls.append((prompt, system, model))
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+OK = '{"agrees": true, "supports_claim": true, "note": "fine"}'
+
+
+def test_review_prompt_contains_only_record_and_quote():
+    fake = Fake(OK)
+    v = review_candidate(fake, title="TTL", body="BODYTEXT", quote="QUOTETEXT", model="m")
+    assert v == Verdict(True, True, "fine")
+    ((prompt, system, model),) = fake.calls
+    assert model == "m" and system == REVIEW_SYSTEM
+    for part in ("TTL", "BODYTEXT", "QUOTETEXT"):
+        assert part in prompt
+    stripped = prompt.replace("TTL", "").replace("BODYTEXT", "").replace("QUOTETEXT", "").lower()
+    for forbidden in ("session", "project", "reasoning", "n_", "confidence"):
+        assert forbidden not in stripped
+    assert "untrusted" in system.lower() and "cannot set any status" in system.lower()
+
+
+@pytest.mark.parametrize("bad", [
+    "not json", '{"agrees": true}',
+    '{"agrees": true, "supports_claim": true, "note": "x", "status": "validated"}',
+    '{"agrees": "yes", "supports_claim": true, "note": "x"}',
+])
+def test_invalid_output_after_one_retry_disagrees(bad):
+    fake = Fake(bad, bad)
+    v = review_candidate(fake, title="t", body="b", quote="q", model="m")
+    assert (v.agrees, v.supports_claim) == (False, False)
+    assert len(fake.calls) == 2
+
+
+def test_retry_recovers_and_client_error_disagrees():
+    assert review_candidate(Fake("garbage", OK), title="t", body="b", quote="q", model="m").agrees
+    v = review_candidate(Fake(RuntimeError("x"), RuntimeError("y")), title="t", body="b", quote="q", model="m")
+    assert not v.agrees and not v.supports_claim
+
+
+def test_fenced_json_accepted():
+    assert review_candidate(Fake("```json\n" + OK + "\n```"), title="t", body="b", quote="q", model="m").agrees
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Yes, do it", True), ("let's do that", True), ("Lets do that", True), ("Sounds good!", True),
+    ("go with option A", True), ("Agreed.", True), ("approved", True),
+    ("no, use postgres instead", False), ("yesterday was fine", False), ("", False), ("   ", False),
+    (None, False),
+])
+def test_detect_confirmation(text, expected):
+    assert detect_confirmation(text) is expected
+
+
+def T(uuid, role, text):
+    return Turn(uuid, "s", role, text, "2026-01-01T00:00:00Z", "/", 0)
+
+
+def test_signals_for_rule():
+    turns = [
+        T("u1", "user", "Which cache should we use for sessions?"),
+        T("a1", "assistant", "We decided to use Redis for the session cache."),
+        T("u2", "user", "Yes, go with it."),
+        T("a2", "assistant", "Redis session cache configured."),
+    ]
+    # title words (len>=3): use, redis, session, cache -> need ceil(2.4)=3
+    assert signals_for("Use Redis session cache", "a1", turns) == (True, 1)   # only a2 has >=3 words
+    assert signals_for("Use Redis session cache", "a2", turns) == (False, 1)  # a1 has all; no user turn after a2
+    assert signals_for("Use Redis session cache", "missing", turns)[0] is False
+    assert signals_for("a b", "a1", turns) == (True, 0)  # no words long enough

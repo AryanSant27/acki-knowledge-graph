@@ -403,7 +403,8 @@ def test_status_output_contains_counts(env, monkeypatch, capsys):
     assert "queue: 1 pending" in out
     assert "last ingest:" in out and "never" not in out
     assert "supported: 1" in out and "unverified: 1" in out  # Decision supported; Session node unverified
-    assert "review backlog: 1" in out
+    # The only unverified record is the Session stub, which is not a review item (final review item 2).
+    assert "review backlog: 0" in out
     assert "spot-check" not in out
 
 

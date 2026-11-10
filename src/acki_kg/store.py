@@ -35,8 +35,9 @@ HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
 HUMAN_ACTOR_PREFIX = "human:"
-# Event kinds that count as a human review decision (with a human: actor) ...
-HUMAN_REVIEW_KINDS: tuple[str, str] = ("set_status", "edit_text")
+# Event kinds that count as a human review decision (with a human: actor). A text edit
+# (``edit_text``) is deliberately NOT a decision: an edited-but-undecided node stays queued ...
+HUMAN_REVIEW_KINDS: tuple[str] = ("set_status",)
 # ... and event kinds that mean a node needs (fresh) attention after such a decision.
 ATTENTION_KINDS: tuple[str, str] = ("needs_human", "add_provenance")
 
@@ -627,16 +628,22 @@ class Store:
 
         A human review decision is an event with an actor starting ``human:`` of kind ``set_status``
         (approve/reject/validate/any status change; set_status writes its status_history row and this
-        event atomically) or ``edit_text``. It removes the node from the queue while ``needs_human``
-        stays set. New attention (a ``needs_human`` mark or merged ``add_provenance`` evidence)
-        recorded after the last human decision puts the node back. AI/system actors never remove a
-        node. Event ids are monotonic, so "after" is exact.
+        event atomically). It removes the node from the queue while ``needs_human`` stays set. A text
+        edit (``edit_text``) is not a decision, so an edited node stays queued until decided. New
+        attention (a ``needs_human`` mark or merged ``add_provenance`` evidence) recorded after the
+        last human decision puts the node back. AI/system actors never remove a node. Event ids are
+        monotonic, so "after" is exact.
+
+        ``Session`` nodes are bookkeeping stubs, not knowledge to review: they are excluded unless
+        flagged (``needs_human``), because flagged items always go to the human queue.
         """
+        kinds = ", ".join("?" * len(HUMAN_REVIEW_KINDS))
         rows = self._conn.execute(
             f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' "
             "AND (n.needs_human = 1 OR n.status = 'unverified') "
+            "AND (n.type != 'Session' OR n.needs_human = 1) "
             "AND NOT EXISTS (SELECT 1 FROM events h WHERE h.record_id = n.id "
-            "  AND substr(h.actor, 1, ?) = ? AND h.kind IN (?, ?) "
+            f"  AND substr(h.actor, 1, ?) = ? AND h.kind IN ({kinds}) "
             "  AND h.id > COALESCE((SELECT MAX(a.id) FROM events a WHERE a.record_id = n.id "
             "    AND a.kind IN (?, ?)), 0)) "
             "ORDER BY n.needs_human DESC, n.seq",

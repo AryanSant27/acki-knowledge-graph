@@ -533,9 +533,31 @@ def test_human_action_removes_node_from_review_queue_but_keeps_flag(store):
     store.update_node_text(edited, "Edited title", "edited body", actor="human:cli")
     store.set_status(plain, "unverified", actor="human:cli", reason="looked at it")
 
+    # A text edit alone is not a decision: the edited node stays queued (final review item 4).
+    assert _queue_ids(store) == {untouched, edited}
+    store.set_status(edited, "supported", actor="human:cli", reason="human_approved")
     assert _queue_ids(store) == {untouched}
     for nid in (approved, validated, edited):
         assert store.get_node(nid).needs_human is True  # the flag itself is preserved
+
+
+def test_text_edit_alone_keeps_node_in_review_queue(store):
+    flagged = _node(store, title="Flagged", needs_human=True)
+    plain = _node(store, title="Plain")
+    store.update_node_text(flagged, "Flagged edited", "masked body", actor="human:cli")
+    store.update_node_text(plain, "Plain edited", "plain body", actor="human:cli")
+    assert _queue_ids(store) == {flagged, plain}
+
+
+def test_session_stubs_are_not_in_review_queue_unless_flagged(store):
+    sess = _node(store, title="sess-1", body="Claude Code session sess-1", type="Session")
+    flagged_sess = _node(store, title="sess-2", body="Claude Code session sess-2", type="Session",
+                         needs_human=True)
+    dec = _node(store, title="Decision")
+    # Unflagged Session stubs never ask a human; a flagged one (secret in the first user turn)
+    # still goes to the human queue, because flagged items always do.
+    assert _queue_ids(store) == {dec, flagged_sess}
+    assert sess not in _queue_ids(store)
 
 
 def test_ai_actor_does_not_remove_node_from_review_queue(store):
@@ -555,8 +577,8 @@ def test_new_flag_or_evidence_after_human_review_requeues_node(store):
     a = _node(store, title="A", needs_human=True)
     b = _node(store, title="B")
     store.set_status(a, "supported", actor="human:cli", reason="human_approved")
-    store.set_status(b, "unverified", actor="human:cli", reason="seen")
     store.update_node_text(b, "B", "seen body", actor="human:cli")
+    store.set_status(b, "unverified", actor="human:cli", reason="seen")
     assert _queue_ids(store) == set()
     store.add_provenance(a, [Provenance("s2", "t9", "fresh evidence from a later session")])
     store.mark_needs_human(b, reason="later flagged evidence")

@@ -114,6 +114,9 @@ def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total:
         except (EOFError, KeyboardInterrupt):
             raise _Quit from None
         if choice == "a":
+            if node.status == "validated":  # a human validation is never downgraded by approve
+                show("already validated; press r to reject or s to skip")
+                continue
             store.set_status(node.id, "supported", actor=ACTOR, reason="human_approved")
             show("approved -> supported")
             return

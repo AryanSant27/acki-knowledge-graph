@@ -220,3 +220,32 @@ def test_review_loop_is_project_scoped(store):
     node(store, title="Theirs", project="p2")
     sc = run(store, ["a"])
     assert "Theirs" not in sc.out
+
+
+# ---- final review items 4 and 9 ------------------------------------------------
+
+def test_edit_then_skip_keeps_node_queued(store):
+    nid = flagged_node(store)
+    run(store, ["e", "", "Configure deploy with a key read from the environment.", "s"])
+    assert store.get_node(nid).status == "unverified"
+    assert [n.id for n in store.review_queue("p1")] == [nid]
+
+
+def test_edit_then_quit_keeps_node_queued(store):
+    nid = node(store)
+    run(store, ["e", "Use SQLite locally", "", "q"])
+    assert store.get_node(nid).title == "Use SQLite locally"
+    assert [n.id for n in store.review_queue("p1")] == [nid]
+
+
+def test_approve_key_never_downgrades_validated_node(store):
+    nid = flagged_node(store)
+    store.set_status(nid, "validated", actor="human:other", reason="human_validated")
+    store.mark_needs_human(nid, reason="new flagged evidence")  # back in the queue
+    assert [n.id for n in store.review_queue("p1")] == [nid]
+    sc = run(store, ["a", "s"])
+    assert store.get_node(nid).status == "validated"
+    assert "already validated; press r to reject or s to skip" in sc.out
+    assert history(store, nid)[-1][0] == "validated"
+    sc = run(store, ["a", "r"])
+    assert store.get_node(nid).status == "rejected"

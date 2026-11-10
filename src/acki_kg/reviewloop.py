@@ -10,9 +10,9 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 
+from . import review_actions
 from .config import get_settings
 from .reader import read_transcript
-from .scanner import scan
 from .store import NodeRow, Store
 
 ACTOR = "human:cli"
@@ -91,18 +91,11 @@ def _show_original(store: Store, node: NodeRow, show: Callable[[str], None], pro
 def _edit(store: Store, project_id: str, node: NodeRow, ask: Callable[[str], str],
           show: Callable[[str], None]) -> bool:
     """Returns True if the text was changed."""
-    title = ask("new title (blank keeps current): ").strip() or node.title
-    body = ask("new body (blank keeps current): ").strip() or node.body
-    if (title, body) == (node.title, node.body):
-        show("no change")
-        return False
-    kinds = sorted({f.kind for f in scan(title) + scan(body)})
-    if kinds:
-        show(f"edit refused: new text still contains flagged content ({', '.join(kinds)}); old text kept")
-        return False
-    store.update_node_text(node.id, title, body, actor=ACTOR, project_id=project_id)
-    show("text updated")
-    return True
+    title = ask("new title (blank keeps current): ").strip() or None
+    body = ask("new body (blank keeps current): ").strip() or None
+    result = review_actions.edit_node(store, project_id, node.id, title, body, actor=ACTOR)
+    show(result.message)
+    return result.ok and result.message == "text updated"
 
 
 def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total: int, *,
@@ -113,21 +106,14 @@ def _review_one(store: Store, project_id: str, node: NodeRow, index: int, total:
             choice = ask("action [a/r/e/v/o/s/q]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             raise _Quit from None
-        if choice == "a":
-            if node.status == "validated":  # a human validation is never downgraded by approve
-                show("already validated; press r to reject or s to skip")
-                continue
-            store.set_status(node.id, "supported", actor=ACTOR, reason="human_approved")
-            show("approved -> supported")
-            return
-        if choice == "r":
-            store.set_status(node.id, "rejected", actor=ACTOR, reason="human_rejected")
-            show("rejected")
-            return
-        if choice == "v":
-            store.set_status(node.id, "validated", actor=ACTOR, reason="human_validated")
-            show("validated")
-            return
+        if choice in ("a", "r", "v"):
+            decide = {"a": review_actions.approve_node, "r": review_actions.reject_node,
+                      "v": review_actions.validate_node}[choice]
+            result = decide(store, project_id, node.id, actor=ACTOR)
+            show(result.message)
+            if result.ok:
+                return
+            continue
         if choice == "e":
             try:
                 changed = _edit(store, project_id, node, ask, show)

@@ -39,6 +39,29 @@ Claude Code gives plugin `SessionEnd` hooks a 1.5 s budget, and a plugin cannot 
 
 Records start unreviewed. Auto-approval is off by default; with `ACKI_REVIEW_ENABLED=1`, `acki ingest` runs a review pass that auto-approves only records meeting the confidence threshold. If the reviewer cannot be reached, the record is left unscored and retried on a later pass.
 
+## Viewer
+
+`acki view` opens a local web page that draws the graph of the current project. Pending records and
+relationships are dashed; decided ones are solid; scanner-flagged records carry a marker. Click a
+record or a relationship to read its masked source quotes, then approve, reject, edit or validate it,
+or confirm a proposed supersession (which marks the older decision `superseded`). One-click
+highlights show the why chain of a decision, its supersession history, and every decision affecting a
+component. The page uses exactly the same rules as `acki review`.
+
+```
+acki view [--port N] [--no-open] [--idle-timeout MINUTES]
+```
+
+It prints a URL with a one-time token and opens it in your browser. The server listens on
+`127.0.0.1` only, stops after 60 idle minutes (`--idle-timeout 0` disables that), and refuses any
+request that does not carry the token cookie, the right `Host`, and (for actions) the page's
+anti-forgery header. It makes no requests to other hosts: the graph library is vendored in the
+package. Stored text is shown as plain text, never as HTML.
+
+What it does not do: create records by hand, show the original unmasked transcript (use `acki review`
+and press `o`), or publish anything. The browser page is checked by hand with
+[docs/viewer-smoke-checklist.md](docs/viewer-smoke-checklist.md).
+
 ## Evaluation and calibration
 
 Human labels (`correct`, `wrong`, `noise`) are the source of truth for extraction quality. All three commands use stored, masked text only and make no LLM calls.

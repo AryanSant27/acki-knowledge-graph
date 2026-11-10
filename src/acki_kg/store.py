@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,7 +30,7 @@ from acki_kg.quotes import normalize_for_match
 from acki_kg.scanner import scan
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -73,6 +73,21 @@ class EdgeRow:
 
 
 @dataclass(frozen=True)
+class ProjectRow:
+    project_id: str
+    name: str
+    root: str | None
+    last_seen: str
+
+
+@dataclass(frozen=True)
+class ProjectCounts:
+    pending_records: int
+    pending_relationships: int
+    total_nodes: int
+
+
+@dataclass(frozen=True)
 class QueuedSession:
     session_id: str
     project_id: str
@@ -96,6 +111,8 @@ _NODE_COLS = (
     "n.confirmed_in_session, n.corroborating_turns, n.created_at, n.updated_at"
 )
 _EDGE_COLS = "id, project_id, src_id, type, dst_id, status, created_at, updated_at"
+_EDGE_COLS_E = "e.id, e.project_id, e.src_id, e.type, e.dst_id, e.status, e.created_at, e.updated_at"
+_CHUNK = 400  # stay well under the SQLite bound-variable limit
 
 
 def _now() -> str:
@@ -128,6 +145,8 @@ def fts_query(text: str) -> str | None:
 def _require_privilege(to_status: str, actor: str) -> None:
     if to_status == "validated" and not actor.startswith(PRIVILEGED_ACTOR_PREFIXES):
         raise PermissionError(f"only human: or check: actors may set 'validated' (got {actor!r})")
+    if to_status == "superseded" and not actor.startswith(HUMAN_ACTOR_PREFIX):
+        raise PermissionError(f"only human: actors may set 'superseded' (got {actor!r})")
 
 
 def _require_status(status: str) -> None:
@@ -663,6 +682,124 @@ class Store:
             (project_id, len(HUMAN_ACTOR_PREFIX), HUMAN_ACTOR_PREFIX, *HUMAN_REVIEW_KINDS, *ATTENTION_KINDS),
         ).fetchall()
         return [_node_row(r) for r in rows]
+
+    # ---- viewer reads (project-scoped, parameterized) -------------------------------------------
+
+    def get_edge(self, edge_id: str) -> EdgeRow | None:
+        row = self._conn.execute(f"SELECT {_EDGE_COLS} FROM edges WHERE id = ?", (edge_id,)).fetchone()
+        return _edge_row(row) if row else None
+
+    def pending_edges(self, project_id: str) -> list[EdgeRow]:
+        """Reviewable relationships awaiting a decision: status ``unverified``, not the structural
+        ``MADE_IN`` type, and neither end ``rejected``. The single definition used by page and terminal."""
+        rows = self._conn.execute(
+            f"SELECT {_EDGE_COLS_E} FROM edges e JOIN nodes s ON s.id = e.src_id "
+            "JOIN nodes d ON d.id = e.dst_id WHERE e.project_id = ? AND e.status = 'unverified' "
+            "AND e.type != 'MADE_IN' AND s.status != 'rejected' AND d.status != 'rejected' "
+            "ORDER BY e.created_at, e.id",
+            (project_id,),
+        ).fetchall()
+        return [_edge_row(r) for r in rows]
+
+    def upsert_project(self, project_id: str, name: str, root: str | None) -> None:
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO projects(project_id, name, root, last_seen) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(project_id) DO UPDATE SET name = excluded.name, root = excluded.root, "
+                "last_seen = excluded.last_seen",
+                (project_id, name, root, _now()),
+            )
+
+    def list_projects(self) -> list[ProjectRow]:
+        rows = self._conn.execute(
+            "SELECT project_id, name, root, last_seen FROM projects ORDER BY last_seen DESC, project_id"
+        ).fetchall()
+        return [ProjectRow(*r) for r in rows]
+
+    def latest_active_project_id(self) -> str | None:
+        row = self._conn.execute("SELECT project_id FROM nodes ORDER BY updated_at DESC, seq DESC LIMIT 1").fetchone()
+        return row[0] if row else None
+
+    def project_counts(self, project_id: str) -> ProjectCounts:
+        total = self._conn.execute("SELECT COUNT(*) FROM nodes WHERE project_id = ?", (project_id,)).fetchone()[0]
+        return ProjectCounts(len(self.review_queue(project_id)), len(self.pending_edges(project_id)), int(total))
+
+    def list_nodes(
+        self, project_id: str, *, statuses: Collection[str] | None = None, limit: int | None = None
+    ) -> list[NodeRow]:
+        sql = f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ?"
+        params: list[Any] = [project_id]
+        if statuses is not None:
+            if not statuses:
+                return []
+            sql += f" AND n.status IN ({', '.join('?' * len(statuses))})"
+            params.extend(statuses)
+        sql += " ORDER BY n.updated_at DESC, n.seq DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [_node_row(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def list_edges_among(
+        self, project_id: str, node_ids: Collection[str], *, statuses: Collection[str] | None = None
+    ) -> list[EdgeRow]:
+        """Edges of the project whose BOTH ends are in ``node_ids`` (the id list is chunked)."""
+        wanted = set(node_ids)
+        if not wanted or (statuses is not None and not statuses):
+            return []
+        ids = sorted(wanted)
+        out: dict[str, EdgeRow] = {}
+        for i in range(0, len(ids), _CHUNK):
+            chunk = ids[i : i + _CHUNK]
+            sql = f"SELECT {_EDGE_COLS} FROM edges WHERE project_id = ? AND src_id IN ({', '.join('?' * len(chunk))})"
+            params: list[Any] = [project_id, *chunk]
+            if statuses is not None:
+                sql += f" AND status IN ({', '.join('?' * len(statuses))})"
+                params.extend(statuses)
+            for r in self._conn.execute(sql, params).fetchall():
+                row = _edge_row(r)
+                if row.dst_id in wanted:
+                    out[row.id] = row
+        return sorted(out.values(), key=lambda e: (e.created_at, e.id))
+
+    def neighbour_ids(
+        self, project_id: str, node_ids: Collection[str], *, include_history: bool = False
+    ) -> set[str]:
+        """Nodes one hop from ``node_ids`` over non-rejected edges (the input ids themselves excluded).
+        Rejected/superseded neighbour nodes are left out unless ``include_history``."""
+        start = set(node_ids)
+        if not start:
+            return set()
+        ids = sorted(start)
+        found: set[str] = set()
+        for i in range(0, len(ids), _CHUNK):
+            chunk = ids[i : i + _CHUNK]
+            marks = ", ".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT src_id, dst_id FROM edges WHERE project_id = ? AND status != 'rejected' "
+                f"AND (src_id IN ({marks}) OR dst_id IN ({marks}))",
+                [project_id, *chunk, *chunk],
+            ).fetchall()
+            for src, dst in rows:
+                found.update(x for x in (src, dst) if x not in start)
+        if include_history:
+            return self._existing_in_project(project_id, found)
+        hidden = ", ".join("?" * len(HIDDEN_STATUSES))
+        return self._existing_in_project(project_id, found, f"AND status NOT IN ({hidden})", list(HIDDEN_STATUSES))
+
+    def _existing_in_project(
+        self, project_id: str, ids: Collection[str], extra_sql: str = "", extra_params: list[Any] | None = None
+    ) -> set[str]:
+        out: set[str] = set()
+        listed = sorted(ids)
+        for i in range(0, len(listed), _CHUNK):
+            chunk = listed[i : i + _CHUNK]
+            rows = self._conn.execute(
+                f"SELECT id FROM nodes WHERE project_id = ? AND id IN ({', '.join('?' * len(chunk))}) {extra_sql}",
+                [project_id, *chunk, *(extra_params or [])],
+            ).fetchall()
+            out.update(r[0] for r in rows)
+        return out
 
     def update_node_text(
         self, node_id: str, title: str, body: str, *, actor: str, project_id: str | None = None

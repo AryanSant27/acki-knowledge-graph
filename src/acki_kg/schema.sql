@@ -139,3 +139,10 @@ CREATE TRIGGER IF NOT EXISTS nodes_fts_au AFTER UPDATE OF title, body ON nodes B
     INSERT INTO nodes_fts(nodes_fts, rowid, title, body) VALUES ('delete', old.seq, old.title, old.body);
     INSERT INTO nodes_fts(rowid, title, body) VALUES (new.seq, new.title, new.body);
 END;
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    root TEXT,
+    last_seen TEXT NOT NULL
+);

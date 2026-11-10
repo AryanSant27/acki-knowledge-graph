@@ -146,3 +146,5 @@ CREATE TABLE IF NOT EXISTS projects (
     root TEXT,
     last_seen TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_record ON events(record_id, id);

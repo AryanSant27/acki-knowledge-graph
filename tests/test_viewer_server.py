@@ -41,7 +41,7 @@ def env(tmp_path):
     monitor = IdleMonitor(0)
     app = create_app(db, token=TOKEN, port=PORT, monitor=monitor, initial_project_id="p1")
     client = TestClient(app, base_url=ORIGIN)
-    client.cookies.set("acki_token", TOKEN)
+    client.cookies.set(f"acki_token_{PORT}", TOKEN)
     return SimpleNamespace(db=db, client=client, ids=ids, app=app, monitor=monitor)
 
 
@@ -72,7 +72,7 @@ def test_token_url_sets_httponly_samesite_cookie_and_redirects(env):
     r = anon.get(f"/?t={TOKEN}", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/"
     cookie = r.headers["set-cookie"].lower()
-    assert f"acki_token={TOKEN}" in cookie and "httponly" in cookie and "samesite=strict" in cookie
+    assert f"acki_token_{PORT}={TOKEN}" in cookie and "httponly" in cookie and "samesite=strict" in cookie
 
 
 def test_wrong_token_url_rejected(env):

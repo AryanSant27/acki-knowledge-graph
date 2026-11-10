@@ -58,6 +58,11 @@ request that does not carry the token cookie, the right `Host`, and (for actions
 anti-forgery header. It makes no requests to other hosts: the graph library is vendored in the
 package. Stored text is shown as plain text, never as HTML.
 
+Browsers do not scope cookies by port, so the viewer names its cookie after its port (two viewers can
+run side by side), but the browser will still send that cookie to any other web server you run on
+`127.0.0.1` while the viewer is open. Stop the viewer when you are done with it (Ctrl+C, or it stops
+itself when idle).
+
 What it does not do: create records by hand, show the original unmasked transcript (use `acki review`
 and press `o`), or publish anything. The browser page is checked by hand with
 [docs/viewer-smoke-checklist.md](docs/viewer-smoke-checklist.md).

@@ -28,7 +28,7 @@ from starlette.requests import cookie_parser
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-COOKIE = "acki_token"
+COOKIE_PREFIX = "acki_token_"  # + port: cookies ignore ports, so each viewer gets its own name
 CSRF_HEADER = "x-acki-csrf"
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -69,6 +69,7 @@ class SecurityMiddleware:
         self.token = token
         self.csrf = csrf_token(token)
         self.monitor = monitor
+        self.cookie_name = f"{COOKIE_PREFIX}{port}"
         self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.origins = {f"http://{h}" for h in self.hosts}
 
@@ -107,9 +108,9 @@ class SecurityMiddleware:
             if not _same(query["t"][0], self.token):
                 return _error(403, "bad_token")
             redirect = RedirectResponse("/", status_code=303)
-            redirect.set_cookie(COOKIE, self.token, httponly=True, samesite="strict", path="/")
+            redirect.set_cookie(self.cookie_name, self.token, httponly=True, samesite="strict", path="/")
             return redirect
-        cookie = cookie_parser(headers.get("cookie", "")).get(COOKIE, "")
+        cookie = cookie_parser(headers.get("cookie", "")).get(self.cookie_name, "")
         if not cookie or not _same(cookie, self.token):
             return _error(401, "unauthorized")
         if method == "POST":

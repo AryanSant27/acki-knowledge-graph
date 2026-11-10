@@ -56,7 +56,8 @@ def graph_payload(store: Store, project_id: str, *, filter: Literal["pending", "
         near = store.neighbour_ids(project_id, base, include_history=history)
         wanted = base | {i for i in near if i in universe}
         scope = [i for i in universe if i in wanted]
-    ordered = list(dict.fromkeys([i for i in first if i in set(scope)] + [i for i in scope if i not in set(first)]))
+    in_scope, in_first = set(scope), set(first)
+    ordered = list(dict.fromkeys([i for i in first if i in in_scope] + [i for i in scope if i not in in_first]))
     cap = max(1, int(cap))
     shown = ordered[:cap]
     edges = store.list_edges_among(project_id, shown, statuses=None if history else list(_LIVE))
@@ -84,11 +85,10 @@ def record_payload(store: Store, retrieval: Retrieval, project_id: str, record_i
             "other_id": other.id if other else (e.dst_id if out else e.src_id),
             "other_title": other.title if other else "", "other_type": other.type if other else "",
         })
-    pending = {n.id for n in store.review_queue(project_id)}
     return {
         "id": view.id, "type": view.type, "title": view.title, "body": view.body, "status": view.status,
         "confidence": view.confidence, "labels": view.labels, "needs_human": node.needs_human,
-        "pending": record_id in pending,
+        "pending": store.is_pending_node(project_id, record_id),
         "flag_note": "sensitive content was flagged and masked; publishing needs care" if node.needs_human else "",
         "provenance": _prov(store, record_id), "connections": connections, "history": _history(store, record_id),
     }
@@ -107,7 +107,7 @@ def edge_payload(store: Store, project_id: str, edge_id: str) -> dict[str, Any] 
     would_do = f"marks {dst.title} as superseded" if e.type == "SUPERSEDES" and dst is not None else None
     return {
         "id": e.id, "type": e.type, "status": e.status, "src": end(src, e.src_id), "dst": end(dst, e.dst_id),
-        "pending": e.id in {x.id for x in store.pending_edges(project_id)},
+        "pending": store.is_pending_edge(project_id, e.id),
         "provenance": _prov(store, e.id), "history": _history(store, e.id), "would_do": would_do,
     }
 

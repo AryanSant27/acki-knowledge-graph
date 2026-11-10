@@ -85,12 +85,14 @@ def approve_node(store: Store, project_id: str, node_id: str, *, actor: str) -> 
 
 def reject_node(store: Store, project_id: str, node_id: str, *, actor: str) -> ActionResult:
     return _set_node(store, project_id, node_id, actor, "rejected", "human_rejected",
-                     "rejected", ("unverified", "supported", "validated"))
+                     "rejected", ("unverified", "supported", "validated", "superseded"))
 
 
 def validate_node(store: Store, project_id: str, node_id: str, *, actor: str) -> ActionResult:
+    # validated -> validated is a deliberate re-affirmation (it records a human decision, which is how
+    # a re-flagged validated record leaves the queue); approve never downgrades a validation.
     return _set_node(store, project_id, node_id, actor, "validated", "human_validated",
-                     "validated", ("unverified", "supported"))
+                     "validated", ("unverified", "supported", "validated"))
 
 
 def edit_node(store: Store, project_id: str, node_id: str, title: str | None, body: str | None,
@@ -102,7 +104,7 @@ def edit_node(store: Store, project_id: str, node_id: str, title: str | None, bo
     node, err = _node(store, project_id, node_id)
     if err is not None or node is None:
         return err or _no("not_found", "record not found")
-    if node.status in _DONE:
+    if node.status == "rejected":  # a superseded record may still be redacted
         return _no("refused", _status_refusal(node.status, node.status))
     new_title = node.title if title is None else title
     new_body = node.body if body is None else body

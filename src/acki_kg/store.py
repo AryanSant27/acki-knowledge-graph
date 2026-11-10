@@ -654,7 +654,7 @@ class Store:
 
     # ---- review ----------------------------------------------------------
 
-    def review_queue(self, project_id: str) -> list[NodeRow]:
+    def review_queue(self, project_id: str, *, only_id: str | None = None) -> list[NodeRow]:
         """Non-rejected nodes of the project that are flagged (needs_human) or unverified, and that a
         HUMAN has not acted on since they last needed attention.
 
@@ -674,12 +674,14 @@ class Store:
             f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' "
             "AND (n.needs_human = 1 OR n.status = 'unverified') "
             "AND (n.type != 'Session' OR n.needs_human = 1) "
-            "AND NOT EXISTS (SELECT 1 FROM events h WHERE h.record_id = n.id "
+            + ("AND n.id = ? " if only_id is not None else "")
+            + "AND NOT EXISTS (SELECT 1 FROM events h WHERE h.record_id = n.id "
             f"  AND substr(h.actor, 1, ?) = ? AND h.kind IN ({kinds}) "
             "  AND h.id > COALESCE((SELECT MAX(a.id) FROM events a WHERE a.record_id = n.id "
             "    AND a.kind IN (?, ?)), 0)) "
             "ORDER BY n.needs_human DESC, n.seq",
-            (project_id, len(HUMAN_ACTOR_PREFIX), HUMAN_ACTOR_PREFIX, *HUMAN_REVIEW_KINDS, *ATTENTION_KINDS),
+            (project_id, *([only_id] if only_id is not None else []), len(HUMAN_ACTOR_PREFIX), HUMAN_ACTOR_PREFIX,
+             *HUMAN_REVIEW_KINDS, *ATTENTION_KINDS),
         ).fetchall()
         return [_node_row(r) for r in rows]
 
@@ -689,17 +691,24 @@ class Store:
         row = self._conn.execute(f"SELECT {_EDGE_COLS} FROM edges WHERE id = ?", (edge_id,)).fetchone()
         return _edge_row(row) if row else None
 
-    def pending_edges(self, project_id: str) -> list[EdgeRow]:
+    def pending_edges(self, project_id: str, *, only_id: str | None = None) -> list[EdgeRow]:
         """Reviewable relationships awaiting a decision: status ``unverified``, not the structural
         ``MADE_IN`` type, and neither end ``rejected``. The single definition used by page and terminal."""
         rows = self._conn.execute(
             f"SELECT {_EDGE_COLS_E} FROM edges e JOIN nodes s ON s.id = e.src_id "
             "JOIN nodes d ON d.id = e.dst_id WHERE e.project_id = ? AND e.status = 'unverified' "
             "AND e.type != 'MADE_IN' AND s.status != 'rejected' AND d.status != 'rejected' "
-            "ORDER BY e.created_at, e.id",
-            (project_id,),
+            + ("AND e.id = ? " if only_id is not None else "")
+            + "ORDER BY e.created_at, e.id",
+            (project_id, *([only_id] if only_id is not None else [])),
         ).fetchall()
         return [_edge_row(r) for r in rows]
+
+    def is_pending_node(self, project_id: str, node_id: str) -> bool:
+        return bool(self.review_queue(project_id, only_id=node_id))
+
+    def is_pending_edge(self, project_id: str, edge_id: str) -> bool:
+        return bool(self.pending_edges(project_id, only_id=edge_id))
 
     def upsert_project(self, project_id: str, name: str, root: str | None) -> None:
         with self.transaction():

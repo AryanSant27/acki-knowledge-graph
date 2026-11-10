@@ -458,6 +458,83 @@ def test_v3_database_upgraded_with_label_source(tmp_path):
         pass
 
 
+def _make_v3_db(path):
+    with Store(path) as s:
+        a = _node(s)
+        s._conn.execute("DROP TABLE labels")
+        s._conn.execute("CREATE TABLE labels (record_id TEXT PRIMARY KEY, label TEXT NOT NULL "
+                        "CHECK (label IN ('correct','wrong','noise')), at TEXT NOT NULL)")
+        s._conn.execute("INSERT INTO labels VALUES (?, 'correct', 't')", (a,))
+        s._conn.execute("DELETE FROM schema_version")
+        s._conn.execute("INSERT INTO schema_version VALUES (3)")
+    return a
+
+
+def _label_cols(path):
+    conn = sqlite3.connect(str(path))
+    try:
+        return [r[1] for r in conn.execute("PRAGMA table_info(labels)")]
+    finally:
+        conn.close()
+
+
+def test_v4_migration_rechecks_column_under_write_lock(tmp_path):
+    """Deterministic race: opener A sees no labels.source, then another opener adds it first."""
+    import threading
+    import time
+
+    path = tmp_path / "v3.db"
+    _make_v3_db(path)
+    other = sqlite3.connect(str(path), isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")  # holds the write lock while A starts
+    errors: list[BaseException] = []
+
+    def open_a():
+        try:
+            Store(path).close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=open_a)
+    t.start()
+    time.sleep(0.5)  # A has read the old schema and is waiting for the lock
+    other.execute("ALTER TABLE labels ADD COLUMN source TEXT NOT NULL DEFAULT 'sample' "
+                  "CHECK (source IN ('sample','audit'))")
+    other.execute("COMMIT")
+    other.close()
+    t.join(20)
+    assert not t.is_alive()
+    assert errors == []
+    assert _label_cols(path).count("source") == 1
+
+
+def test_v4_migration_concurrent_first_openers(tmp_path):
+    import threading
+
+    for round_ in range(3):
+        path = tmp_path / f"v3_{round_}.db"
+        _make_v3_db(path)
+        barrier = threading.Barrier(4, timeout=20)
+        errors: list[BaseException] = []
+
+        def opener():
+            try:
+                barrier.wait()
+                Store(path).close()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=opener) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(30)
+        assert errors == []
+        assert _label_cols(path).count("source") == 1
+        with Store(path) as s:
+            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(4,)]
+
+
 def test_set_confidence(store):
     a = _node(store)
     store.set_confidence(a, 0.9)

@@ -182,12 +182,22 @@ class Store:
         has_labels = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
         ).fetchone()
-        if has_labels and "source" not in {r[1] for r in self._conn.execute("PRAGMA table_info(labels)")}:
-            # v4: labels.source (ALTER is not idempotent in SQL, so it is guarded here)
-            self._conn.execute(
-                "ALTER TABLE labels ADD COLUMN source TEXT NOT NULL DEFAULT 'sample' "
-                "CHECK (source IN ('sample','audit'))"
-            )
+        if has_labels and not self._labels_has_source():
+            # v4: labels.source. ALTER is not idempotent in SQL, and another process may be
+            # upgrading the same file right now, so the check is repeated under the write lock.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._labels_has_source():
+                    self._conn.execute(
+                        "ALTER TABLE labels ADD COLUMN source TEXT NOT NULL DEFAULT 'sample' "
+                        "CHECK (source IN ('sample','audit'))"
+                    )
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
         # schema.sql is idempotent (IF NOT EXISTS everywhere), so re-running it on an
         # older database adds the objects introduced since that version.
         sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -197,6 +207,9 @@ class Store:
             + "\nDELETE FROM schema_version;"
             + f"\nINSERT INTO schema_version(version) VALUES ({SCHEMA_VERSION});\nCOMMIT;"
         )
+
+    def _labels_has_source(self) -> bool:
+        return "source" in {r[1] for r in self._conn.execute("PRAGMA table_info(labels)")}
 
     @contextmanager
     def transaction(self) -> Iterator[None]:

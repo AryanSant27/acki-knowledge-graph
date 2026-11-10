@@ -1,0 +1,526 @@
+"""SQLite store for the acki knowledge graph.
+
+Concurrency model: one ``Store`` (one sqlite3 connection) per thread. The
+connection runs in autocommit mode (``isolation_level=None``). Each public
+mutating method is atomic: outside ``transaction()`` it opens its own
+``BEGIN IMMEDIATE`` and commits; inside ``transaction()`` it joins the open
+transaction (no nested BEGIN).
+
+FTS query sanitization: user text is reduced to word tokens (``\\w+``), each
+token is double-quoted as an FTS5 string literal and the tokens are joined
+with ``OR``; results are ranked by bm25. Punctuation, quotes and FTS operators
+in the input therefore can never raise.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from importlib import resources
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
+
+SCHEMA_VERSION = 1
+HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
+PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
+LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
+
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+@dataclass(frozen=True)
+class NodeRow:
+    id: str
+    project_id: str
+    type: str
+    title: str
+    body: str
+    status: str
+    confidence: float | None
+    needs_human: bool
+    confirmed_in_session: bool
+    corroborating_turns: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class EdgeRow:
+    id: str
+    project_id: str
+    src_id: str
+    type: str
+    dst_id: str
+    status: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class QueuedSession:
+    session_id: str
+    project_id: str
+    transcript_path: str
+    state: str
+    enqueued_at: str
+
+
+@dataclass(frozen=True)
+class StatusChange:
+    record_id: str
+    from_status: str | None
+    to_status: str
+    actor: str
+    reason: str
+    at: str
+
+
+_NODE_COLS = (
+    "n.id, n.project_id, n.type, n.title, n.body, n.status, n.confidence, n.needs_human, "
+    "n.confirmed_in_session, n.corroborating_turns, n.created_at, n.updated_at"
+)
+_EDGE_COLS = "id, project_id, src_id, type, dst_id, status, created_at, updated_at"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _node_row(r: tuple[Any, ...]) -> NodeRow:
+    return NodeRow(
+        id=r[0], project_id=r[1], type=r[2], title=r[3], body=r[4], status=r[5],
+        confidence=r[6], needs_human=bool(r[7]), confirmed_in_session=bool(r[8]),
+        corroborating_turns=int(r[9]), created_at=r[10], updated_at=r[11],
+    )
+
+
+def _edge_row(r: tuple[Any, ...]) -> EdgeRow:
+    return EdgeRow(*r)
+
+
+def fts_query(text: str) -> str | None:
+    """Turn arbitrary user text into a safe FTS5 MATCH expression (or None if no tokens)."""
+    tokens = _TOKEN_RE.findall(text or "")
+    if not tokens:
+        return None
+    seen: dict[str, None] = {}
+    for t in tokens:
+        seen.setdefault(t.lower(), None)
+    return " OR ".join(f'"{t}"' for t in seen)
+
+
+def _require_privilege(to_status: str, actor: str) -> None:
+    if to_status == "validated" and not actor.startswith(PRIVILEGED_ACTOR_PREFIXES):
+        raise PermissionError(f"only human: or check: actors may set 'validated' (got {actor!r})")
+
+
+def _require_status(status: str) -> None:
+    if status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}")
+
+
+def _check_fts5() -> None:
+    probe = sqlite3.connect(":memory:")
+    try:
+        probe.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+    except sqlite3.OperationalError as exc:
+        raise RuntimeError(
+            "this Python's sqlite3 build lacks FTS5, which acki_kg requires; "
+            "use a Python/SQLite build compiled with SQLITE_ENABLE_FTS5"
+        ) from exc
+    finally:
+        probe.close()
+
+
+class Store:
+    def __init__(self, path: Path | str) -> None:
+        _check_fts5()
+        self._conn = sqlite3.connect(
+            str(path), isolation_level=None, check_same_thread=False, timeout=5.0
+        )
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._ensure_schema()
+
+    # ---- lifecycle -------------------------------------------------------
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def _ensure_schema(self) -> None:
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+        ).fetchone()
+        if exists and self._conn.execute("SELECT 1 FROM schema_version").fetchone():
+            return
+        sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
+        self._conn.executescript(
+            "BEGIN IMMEDIATE;\n"
+            + sql
+            + f"\nINSERT INTO schema_version(version) SELECT {SCHEMA_VERSION} "
+            "WHERE NOT EXISTS (SELECT 1 FROM schema_version);\nCOMMIT;"
+        )
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """BEGIN IMMEDIATE ... COMMIT/ROLLBACK. Re-entrant: an inner call joins the outer one."""
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:  # SQLite may already have rolled back on some errors
+                self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    def _log(self, kind: str, record_id: str, actor: str, detail: dict[str, Any]) -> None:
+        self._conn.execute(
+            "INSERT INTO events(kind, record_id, actor, at, detail) VALUES (?, ?, ?, ?, ?)",
+            (kind, record_id, actor, _now(), json.dumps(detail, sort_keys=True)),
+        )
+
+    def _insert_provenance(self, record_id: str, provenance: list[Provenance]) -> None:
+        self._conn.executemany(
+            "INSERT INTO provenance(record_id, session_id, turn_uuid, quote, extractor_run_id) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(record_id, p.session_id, p.turn_uuid, p.quote, p.extractor_run_id) for p in provenance],
+        )
+
+    @staticmethod
+    def _validate_provenance(provenance: list[Provenance]) -> None:
+        if not provenance:
+            raise ValueError("every record needs at least one provenance entry")
+        for p in provenance:
+            if not isinstance(p, Provenance) or not p.quote.strip():
+                raise ValueError("provenance entries must be Provenance with a non-empty quote")
+
+    # ---- nodes and edges -------------------------------------------------
+
+    def add_node(
+        self,
+        project_id: str,
+        type: NodeType,
+        title: str,
+        body: str,
+        *,
+        provenance: list[Provenance],
+        status: Status = "unverified",
+        confidence: float | None = None,
+        needs_human: bool = False,
+        actor: str = "system",
+    ) -> str:
+        self._validate_provenance(provenance)
+        if type not in NODE_TYPES:
+            raise ValueError(f"unknown node type {type!r}")
+        _require_status(status)
+        _require_privilege(status, actor)
+        if confidence is not None and not 0.0 <= confidence <= 1.0:
+            raise ValueError("confidence must be within [0, 1]")
+        node_id = "n_" + uuid4().hex
+        now = _now()
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO nodes(id, project_id, type, title, body, status, confidence, needs_human, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (node_id, project_id, type, title, body, status, confidence, int(needs_human), now, now),
+            )
+            self._insert_provenance(node_id, provenance)
+            self._conn.execute(
+                "INSERT INTO status_history(record_id, from_status, to_status, actor, reason, at) "
+                "VALUES (?, NULL, ?, ?, 'created', ?)",
+                (node_id, status, actor, now),
+            )
+            self._log("add_node", node_id, actor, {
+                "project_id": project_id, "type": type, "title": title, "status": status,
+                "confidence": confidence, "needs_human": needs_human, "provenance": len(provenance),
+            })
+        return node_id
+
+    def add_edge(
+        self,
+        project_id: str,
+        src_id: str,
+        type: EdgeType,
+        dst_id: str,
+        *,
+        provenance: list[Provenance],
+        status: Status = "unverified",
+        actor: str = "system",
+    ) -> str:
+        self._validate_provenance(provenance)
+        if type not in EDGE_TYPES:
+            raise ValueError(f"unknown edge type {type!r}")
+        _require_status(status)
+        _require_privilege(status, actor)
+        edge_id = "e_" + uuid4().hex
+        now = _now()
+        with self.transaction():
+            for end in (src_id, dst_id):
+                row = self._conn.execute("SELECT project_id FROM nodes WHERE id = ?", (end,)).fetchone()
+                if row is None:
+                    raise ValueError(f"edge endpoint {end!r} does not exist")
+                if row[0] != project_id:
+                    raise ValueError(f"edge endpoint {end!r} belongs to another project")
+            self._conn.execute(
+                "INSERT INTO edges(id, project_id, src_id, type, dst_id, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (edge_id, project_id, src_id, type, dst_id, status, now, now),
+            )
+            self._insert_provenance(edge_id, provenance)
+            self._conn.execute(
+                "INSERT INTO status_history(record_id, from_status, to_status, actor, reason, at) "
+                "VALUES (?, NULL, ?, ?, 'created', ?)",
+                (edge_id, status, actor, now),
+            )
+            self._log("add_edge", edge_id, actor, {
+                "project_id": project_id, "src_id": src_id, "type": type, "dst_id": dst_id,
+                "status": status, "provenance": len(provenance),
+            })
+        return edge_id
+
+    def set_status(self, record_id: str, to_status: Status, *, actor: str, reason: str) -> None:
+        _require_status(to_status)
+        _require_privilege(to_status, actor)
+        if record_id.startswith("n_"):
+            table = "nodes"
+        elif record_id.startswith("e_"):
+            table = "edges"
+        else:
+            raise ValueError(f"record id {record_id!r} is neither a node (n_) nor an edge (e_)")
+        now = _now()
+        with self.transaction():
+            # table is one of two fixed identifiers chosen above, never user input.
+            row = self._conn.execute(f"SELECT status FROM {table} WHERE id = ?", (record_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"record {record_id!r} does not exist")
+            from_status = row[0]
+            self._conn.execute(
+                f"UPDATE {table} SET status = ?, updated_at = ? WHERE id = ?", (to_status, now, record_id)
+            )
+            self._conn.execute(
+                "INSERT INTO status_history(record_id, from_status, to_status, actor, reason, at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (record_id, from_status, to_status, actor, reason, now),
+            )
+            self._log("set_status", record_id, actor, {"from": from_status, "to": to_status, "reason": reason})
+
+    def set_signals(
+        self, node_id: str, confirmed: bool, corroborating: int, *, actor: str = "system"
+    ) -> None:
+        if corroborating < 0:
+            raise ValueError("corroborating must be >= 0")
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE nodes SET confirmed_in_session = ?, corroborating_turns = ?, updated_at = ? WHERE id = ?",
+                (int(confirmed), int(corroborating), _now(), node_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"node {node_id!r} does not exist")
+            self._log("set_signals", node_id, actor, {"confirmed": bool(confirmed), "corroborating": int(corroborating)})
+
+    def get_node(self, node_id: str) -> NodeRow | None:
+        r = self._conn.execute(f"SELECT {_NODE_COLS} FROM nodes n WHERE n.id = ?", (node_id,)).fetchone()
+        return _node_row(r) if r else None
+
+    def get_edges(self, node_id: str, *, direction: Literal["out", "in", "both"] = "both") -> list[EdgeRow]:
+        if direction == "out":
+            where, params = "src_id = ?", (node_id,)
+        elif direction == "in":
+            where, params = "dst_id = ?", (node_id,)
+        elif direction == "both":
+            where, params = "src_id = ? OR dst_id = ?", (node_id, node_id)
+        else:
+            raise ValueError(f"bad direction {direction!r}")
+        rows = self._conn.execute(
+            f"SELECT {_EDGE_COLS} FROM edges WHERE {where} ORDER BY created_at, id", params
+        ).fetchall()
+        return [_edge_row(r) for r in rows]
+
+    def provenance_for(self, record_id: str) -> list[Provenance]:
+        rows = self._conn.execute(
+            "SELECT session_id, turn_uuid, quote, extractor_run_id FROM provenance WHERE record_id = ? ORDER BY id",
+            (record_id,),
+        ).fetchall()
+        return [Provenance(*r) for r in rows]
+
+    def status_history_for(self, record_id: str) -> list[StatusChange]:
+        rows = self._conn.execute(
+            "SELECT record_id, from_status, to_status, actor, reason, at FROM status_history "
+            "WHERE record_id = ? ORDER BY id",
+            (record_id,),
+        ).fetchall()
+        return [StatusChange(*r) for r in rows]
+
+    # ---- retrieval -------------------------------------------------------
+
+    def search_fts(
+        self, project_id: str, query: str, *, include_history: bool = False, limit: int = 10
+    ) -> list[NodeRow]:
+        match = fts_query(query)
+        if match is None or limit <= 0:
+            return []
+        sql = (
+            f"SELECT {_NODE_COLS} FROM nodes_fts JOIN nodes n ON n.seq = nodes_fts.rowid "
+            "WHERE nodes_fts MATCH ? AND n.project_id = ?"
+        )
+        params: list[Any] = [match, project_id]
+        if not include_history:
+            sql += " AND n.status NOT IN (?, ?)"
+            params += list(HIDDEN_STATUSES)
+        sql += " ORDER BY bm25(nodes_fts), n.seq LIMIT ?"
+        params.append(int(limit))
+        return [_node_row(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def traverse(
+        self,
+        project_id: str,
+        start_id: str,
+        *,
+        edge_types: list[EdgeType] | None = None,
+        max_depth: int = 3,
+    ) -> list[tuple[NodeRow, int]]:
+        """Undirected walk from start_id over edges of this project.
+
+        Returns each reachable node (excluding the start) once with its minimum
+        hop distance, ordered by depth. Cycle-safe: depth is bounded and UNION
+        de-duplicates (node, depth) pairs. Statuses are not filtered; callers
+        label or filter by NodeRow.status.
+        """
+        if max_depth < 1:
+            return []
+        type_filter = ""
+        params: list[Any] = [start_id, int(max_depth), project_id]
+        if edge_types is not None:
+            for t in edge_types:
+                if t not in EDGE_TYPES:
+                    raise ValueError(f"unknown edge type {t!r}")
+            if not edge_types:
+                return []
+            type_filter = " AND e.type IN (" + ",".join("?" * len(edge_types)) + ")"
+            params += list(edge_types)
+        params += [project_id, start_id]
+        sql = (
+            "WITH RECURSIVE walk(id, depth) AS ("
+            " SELECT ?, 0"
+            " UNION"
+            " SELECT CASE WHEN e.src_id = w.id THEN e.dst_id ELSE e.src_id END, w.depth + 1"
+            " FROM walk w JOIN edges e ON (e.src_id = w.id OR e.dst_id = w.id)"
+            " WHERE w.depth < ? AND e.project_id = ?" + type_filter +
+            ") "
+            f"SELECT {_NODE_COLS}, MIN(walk.depth) AS d FROM walk JOIN nodes n ON n.id = walk.id"
+            " WHERE n.project_id = ? AND n.id != ?"
+            " GROUP BY n.id ORDER BY d, n.seq"
+        )
+        return [(_node_row(r[:12]), int(r[12])) for r in self._conn.execute(sql, params).fetchall()]
+
+    # ---- ingest queue and cursor ----------------------------------------
+
+    def enqueue_session(
+        self, project_id: str, session_id: str, transcript_path: str, *, actor: str = "system"
+    ) -> None:
+        """Idempotent. A session already pending with the same path is left alone;
+        a 'done' session is put back to 'pending' (its cursor keeps incremental ingest cheap)."""
+        with self.transaction():
+            cur = self._conn.execute(
+                "INSERT INTO session_queue(session_id, project_id, transcript_path, state, enqueued_at) "
+                "VALUES (?, ?, ?, 'pending', ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET state = 'pending', done_at = NULL, "
+                "project_id = excluded.project_id, transcript_path = excluded.transcript_path "
+                "WHERE session_queue.state != 'pending' "
+                "OR session_queue.transcript_path != excluded.transcript_path "
+                "OR session_queue.project_id != excluded.project_id",
+                (session_id, project_id, str(transcript_path), _now()),
+            )
+            if cur.rowcount:
+                self._log("enqueue", session_id, actor, {"project_id": project_id, "transcript_path": str(transcript_path)})
+
+    def pending_sessions(self) -> list[QueuedSession]:
+        rows = self._conn.execute(
+            "SELECT session_id, project_id, transcript_path, state, enqueued_at FROM session_queue "
+            "WHERE state = 'pending' ORDER BY enqueued_at, rowid"
+        ).fetchall()
+        return [QueuedSession(*r) for r in rows]
+
+    def mark_session_done(self, session_id: str, *, actor: str = "system") -> None:
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE session_queue SET state = 'done', done_at = ? WHERE session_id = ? AND state != 'done'",
+                (_now(), session_id),
+            )
+            if cur.rowcount:
+                self._log("session_done", session_id, actor, {})
+
+    def get_cursor(self, session_id: str) -> int:
+        row = self._conn.execute("SELECT line_no FROM ingest_cursor WHERE session_id = ?", (session_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def set_cursor(self, session_id: str, line_no: int) -> None:
+        # Not written to events: it is ingest bookkeeping, not a change to graph records.
+        self._conn.execute(
+            "INSERT INTO ingest_cursor(session_id, line_no) VALUES (?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET line_no = excluded.line_no",
+            (session_id, int(line_no)),
+        )
+
+    # ---- review ----------------------------------------------------------
+
+    def review_queue(self, project_id: str) -> list[NodeRow]:
+        rows = self._conn.execute(
+            f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' "
+            "AND (n.needs_human = 1 OR n.status = 'unverified') ORDER BY n.needs_human DESC, n.seq",
+            (project_id,),
+        ).fetchall()
+        return [_node_row(r) for r in rows]
+
+    def record_label(
+        self, record_id: str, label: Literal["correct", "wrong", "noise"], *, actor: str = "system"
+    ) -> None:
+        if label not in LABELS:
+            raise ValueError(f"unknown label {label!r}")
+        with self.transaction():
+            exists = self._conn.execute(
+                "SELECT 1 FROM nodes WHERE id = ? UNION ALL SELECT 1 FROM edges WHERE id = ?",
+                (record_id, record_id),
+            ).fetchone()
+            if not exists:
+                raise ValueError(f"record {record_id!r} does not exist")
+            self._conn.execute(
+                "INSERT INTO labels(record_id, label, at) VALUES (?, ?, ?) "
+                "ON CONFLICT(record_id) DO UPDATE SET label = excluded.label, at = excluded.at",
+                (record_id, label, _now()),
+            )
+            self._log("label", record_id, actor, {"label": label})
+
+    # ---- settings overrides ---------------------------------------------
+
+    def get_override(self, key: str) -> str | None:
+        row = self._conn.execute("SELECT value FROM settings_override WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_override(self, key: str, value: str, *, actor: str = "system") -> None:
+        with self.transaction():
+            self._conn.execute(
+                "INSERT INTO settings_override(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self._log("override", key, actor, {"value": value})

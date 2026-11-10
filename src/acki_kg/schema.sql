@@ -1,0 +1,117 @@
+-- acki_kg schema, version 1. Applied once by Store when schema_version is absent.
+
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER NOT NULL
+);
+
+-- seq is an explicit rowid alias so FTS external-content rowids survive VACUUM.
+CREATE TABLE IF NOT EXISTS nodes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('Session','Decision','Observation','Alternative','Evidence','Artifact','Entity','Task')),
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified','supported','validated','rejected','superseded')),
+    confidence REAL CHECK (confidence IS NULL OR (confidence >= 0.0 AND confidence <= 1.0)),
+    needs_human INTEGER NOT NULL DEFAULT 0 CHECK (needs_human IN (0, 1)),
+    confirmed_in_session INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_in_session IN (0, 1)),
+    corroborating_turns INTEGER NOT NULL DEFAULT 0 CHECK (corroborating_turns >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_project_status ON nodes(project_id, status);
+
+CREATE TABLE IF NOT EXISTS edges (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    src_id TEXT NOT NULL REFERENCES nodes(id),
+    type TEXT NOT NULL CHECK (type IN ('MADE_IN','CONSIDERED','SUPPORTED_BY','AFFECTS','IMPLEMENTED_IN','SUPERSEDES','REFERENCES')),
+    dst_id TEXT NOT NULL REFERENCES nodes(id),
+    status TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified','supported','validated','rejected','superseded')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
+
+-- record_id is a node id (n_...) or an edge id (e_...).
+CREATE TABLE IF NOT EXISTS provenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    turn_uuid TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    extractor_run_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_provenance_record ON provenance(record_id);
+
+CREATE TABLE IF NOT EXISTS status_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    record_id TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_status_history_record ON status_history(record_id);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    at TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_cursor (
+    session_id TEXT PRIMARY KEY,
+    line_no INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_queue (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    transcript_path TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done')),
+    enqueued_at TEXT NOT NULL,
+    done_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS labels (
+    record_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL CHECK (label IN ('correct','wrong','noise')),
+    at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings_override (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Append-only logs.
+CREATE TRIGGER IF NOT EXISTS status_history_no_update BEFORE UPDATE ON status_history
+BEGIN SELECT RAISE(ABORT, 'status_history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS status_history_no_delete BEFORE DELETE ON status_history
+BEGIN SELECT RAISE(ABORT, 'status_history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
+
+-- Full-text index over node title + body (external content, kept in sync by triggers).
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    title, body, content='nodes', content_rowid='seq', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS nodes_fts_ai AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts(rowid, title, body) VALUES (new.seq, new.title, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_fts_ad AFTER DELETE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, title, body) VALUES ('delete', old.seq, old.title, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_fts_au AFTER UPDATE OF title, body ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, title, body) VALUES ('delete', old.seq, old.title, old.body);
+    INSERT INTO nodes_fts(rowid, title, body) VALUES (new.seq, new.title, new.body);
+END;

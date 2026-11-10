@@ -274,3 +274,65 @@ def test_bad_override_does_not_lower_valid_threshold(store, override):
 def test_apply_auto_approval_rejects_nonfinite_score(store, score):
     n = node(store)
     assert apply_auto_approval(store, on(), n, score) is False
+
+
+# ---- reviewer outage is not a verdict (final review, item 3) -----------------
+
+from acki_kg.llm import LlmError  # noqa: E402
+
+
+class Seq:
+    """Returns/raises scripted responses in order; repeats the last one when exhausted."""
+
+    def __init__(self, *responses):
+        self.responses, self.calls = list(responses), 0
+
+    def complete(self, prompt, *, system, model):
+        self.calls += 1
+        r = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def test_llm_error_stores_no_score_and_no_fingerprint_then_rereviews(store):
+    n = _ready(store)
+    down = Seq(LlmError("claude -p exited 1"))
+    assert run_review_pass(store, down, on(), "p1") == 0
+    assert down.calls == 2  # one retry, then give up on this node for this pass
+    row = store.get_node(n)
+    assert row.confidence is None and row.status == "unverified"
+    assert store.get_review_fingerprint(n) is None
+    up = Seq(YES)
+    assert run_review_pass(store, up, on(), "p1") == 1  # re-reviewed on the next pass
+    assert up.calls == 1 and store.get_node(n).status == "supported"
+
+
+def test_invalid_output_after_retry_is_recorded_as_disagree(store):
+    n = node(store)
+    fake = Seq("garbage")
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 2
+    assert store.get_review_fingerprint(n) is not None
+    assert store.get_node(n).confidence == pytest.approx(0.025)  # precision term only
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 2  # a genuine "no" is not re-asked
+
+
+def test_pass_stops_after_three_consecutive_llm_errors(store):
+    ids = [node(store, title=f"T{i}") for i in range(6)]
+    down = Seq(LlmError("offline"))
+    assert run_review_pass(store, down, on(), "p1") == 0
+    assert down.calls == 3 * 2
+    assert all(store.get_review_fingerprint(i) is None for i in ids)
+    assert all(store.get_node(i).confidence is None for i in ids)
+
+
+def test_llm_error_counter_resets_after_a_good_review(store):
+    ids = [node(store, title=f"T{i}") for i in range(5)]
+    err = LlmError("blip")
+    # node0: error x2; node1: error x2; node2: ok; node3: error x2; node4: error x2 -> no early stop
+    fake = Seq(err, err, err, err, YES, err, err, err, err, YES)
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 9
+    assert [store.get_review_fingerprint(i) is not None for i in ids] == [False, False, True, False, False]

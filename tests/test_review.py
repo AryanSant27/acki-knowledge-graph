@@ -1,5 +1,6 @@
 import pytest
 
+from acki_kg.llm import LlmError
 from acki_kg.review import REVIEW_SYSTEM, Verdict, detect_confirmation, review_candidate, signals_for
 from acki_kg.types import Turn
 
@@ -46,10 +47,19 @@ def test_invalid_output_after_one_retry_disagrees(bad):
     assert len(fake.calls) == 2
 
 
-def test_retry_recovers_and_client_error_disagrees():
+def test_retry_recovers_and_reviewer_outage_is_not_a_verdict():
     assert review_candidate(Fake("garbage", OK), title="t", body="b", quote="q", model="m").agrees
-    v = review_candidate(Fake(RuntimeError("x"), RuntimeError("y")), title="t", body="b", quote="q", model="m")
-    assert not v.agrees and not v.supports_claim
+    # A transport/CLI failure is not a "no": no verdict at all (the caller retries later).
+    fake = Fake(LlmError("x"), LlmError("y"))
+    assert review_candidate(fake, title="t", body="b", quote="q", model="m") is None
+    assert len(fake.calls) == 2
+    assert review_candidate(Fake("garbage", LlmError("y")), title="t", body="b", quote="q", model="m") is None
+    assert review_candidate(Fake(LlmError("x"), OK), title="t", body="b", quote="q", model="m").agrees
+
+
+def test_unexpected_client_exception_propagates():
+    with pytest.raises(RuntimeError):
+        review_candidate(Fake(RuntimeError("bug")), title="t", body="b", quote="q", model="m")
 
 
 def test_fenced_json_accepted():

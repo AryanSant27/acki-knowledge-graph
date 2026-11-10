@@ -1,7 +1,9 @@
 """Independent AI review (fresh context) and transcript-derived confidence signals.
 
 The reviewer sees ONLY a record's title, body and quote plus the instruction. It returns a
-verdict; it can never set status. Invalid output after one retry counts as "disagrees".
+verdict; it can never set status. Invalid output after one retry counts as "disagrees". A
+transport/CLI failure (``LlmError``) is NOT a verdict: ``review_candidate`` returns None so the
+caller records nothing and the record is reviewed again on a later pass.
 """
 from __future__ import annotations
 
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict
 
 from .jsonparse import ParseError, parse_json_model
-from .llm import LlmClient
+from .llm import LlmClient, LlmError
 from .quotes import normalize_for_match
 from .types import Turn
 
@@ -48,18 +50,27 @@ def render_review_prompt(title: str, body: str, quote: str) -> str:
     )
 
 
-def review_candidate(client: LlmClient, *, title: str, body: str, quote: str, model: str) -> Verdict:
+def review_candidate(
+    client: LlmClient, *, title: str, body: str, quote: str, model: str
+) -> Verdict | None:
+    """Two attempts. A valid reply -> its Verdict; two replies that do not parse -> "disagrees";
+    if any attempt failed with LlmError and none produced a valid reply -> None (no verdict).
+    Other exceptions propagate (a bug is never recorded as a reviewer's answer)."""
     prompt = render_review_prompt(title, body, quote)
+    outage = False
     for _ in range(2):
         try:
             raw = client.complete(prompt, system=REVIEW_SYSTEM, model=model)
-        except Exception:  # noqa: BLE001 - an unreachable reviewer must never approve
+        except LlmError:
+            outage = True
             continue
         try:
             v = parse_json_model(raw, _VerdictModel)
         except ParseError:
             continue
         return Verdict(v.agrees, v.supports_claim, v.note)
+    if outage:
+        return None
     return Verdict(False, False, "invalid reviewer output; left for human review")
 
 

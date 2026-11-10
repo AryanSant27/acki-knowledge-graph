@@ -11,6 +11,7 @@ The model's self-reported extraction confidence is deliberately NOT an input.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from dataclasses import dataclass
 
@@ -28,6 +29,9 @@ CORROBORATION_SATURATION = 3
 MIN_LABELS_FOR_PRECISION = 5
 DEFAULT_TYPE_PRECISION = 0.5
 AUTO_ACTOR = "auto:reviewer"
+MAX_CONSECUTIVE_OUTAGES = 3
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,7 @@ def run_review_pass(store: Store, client: LlmClient, settings: Settings, project
     counts = store.label_counts_by_type(project_id)
     approved = 0
     reviewed = 0
+    outages = 0
     for node in store.review_queue(project_id):  # oldest first
         if node.status != "unverified" or node.needs_human or node.type == "Session":
             continue
@@ -130,6 +135,16 @@ def run_review_pass(store: Store, client: LlmClient, settings: Settings, project
         verdict = review_candidate(
             client, title=node.title, body=node.body, quote=quote, model=settings.extractor_model
         )
+        if verdict is None:
+            # Reviewer unreachable: not a "no". Store neither a score nor a fingerprint, so the
+            # node is reviewed again on a later pass.
+            outages += 1
+            log.warning("reviewer unavailable for %s; skipped, will retry on a later pass", node.id)
+            if outages >= MAX_CONSECUTIVE_OUTAGES:
+                log.warning("stopping review pass after %d consecutive reviewer failures", outages)
+                break
+            continue
+        outages = 0
         score = compute_confidence(Signals(
             quote_valid=bool(quote.strip()), flagged=node.needs_human,
             reviewer_agrees=verdict.agrees, supports_claim=verdict.supports_claim,

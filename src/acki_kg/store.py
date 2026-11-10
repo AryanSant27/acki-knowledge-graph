@@ -29,7 +29,7 @@ from uuid import uuid4
 from acki_kg.quotes import normalize_for_match
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -621,6 +621,21 @@ class Store:
             (project_id,),
         ).fetchall()
         return {t: (int(c), int(total)) for t, c, total in rows}
+
+    def get_review_fingerprint(self, node_id: str) -> str | None:
+        row = self._conn.execute("SELECT fingerprint FROM review_log WHERE record_id = ?", (node_id,)).fetchone()
+        return row[0] if row else None
+
+    def record_review(self, node_id: str, fingerprint: str, *, actor: str = "system") -> None:
+        with self.transaction():
+            if self._conn.execute("SELECT 1 FROM nodes WHERE id = ?", (node_id,)).fetchone() is None:
+                raise ValueError(f"node {node_id!r} does not exist")
+            self._conn.execute(
+                "INSERT INTO review_log(record_id, fingerprint, at) VALUES (?, ?, ?) "
+                "ON CONFLICT(record_id) DO UPDATE SET fingerprint = excluded.fingerprint, at = excluded.at",
+                (node_id, fingerprint, _now()),
+            )
+            self._log("review", node_id, actor, {"fingerprint": fingerprint})
 
     # ---- settings overrides ---------------------------------------------
 

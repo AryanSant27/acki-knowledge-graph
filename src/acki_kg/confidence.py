@@ -3,11 +3,14 @@
 Weights sum to 1.0. Reviewer verdicts are strongest; a human confirmation in the session comes
 next; corroboration (saturating at 3 turns) and per-type historical precision are small.
 agrees+supports alone = 0.65 (+0.025 at default precision) < 0.85; adding confirmed_in_session
-gives 0.85 + the precision term, which clears the default threshold; all signals = 1.0.
+gives 0.85 + the precision term (exactly 0.85 at precision 0.0; scores are rounded to 6 decimals
+to avoid float dust), which clears the default threshold; all signals = 1.0.
+Every scored node's score is stored in nodes.confidence; the extractor's value is never stored.
 The model's self-reported extraction confidence is deliberately NOT an input.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 
@@ -50,7 +53,7 @@ def compute_confidence(s: Signals) -> float | None:
         + W_CORROBORATION * corr
         + W_TYPE_PRECISION * precision
     )
-    return min(1.0, max(0.0, score))
+    return round(min(1.0, max(0.0, score)), 6)
 
 
 def effective_threshold(store: Store, settings: Settings) -> float:
@@ -86,14 +89,28 @@ def _type_precision(counts: dict[str, tuple[int, int]], node_type: str) -> float
     return correct / total if total >= MIN_LABELS_FOR_PRECISION else DEFAULT_TYPE_PRECISION
 
 
+def _fingerprint(store: Store, node) -> str:
+    """Hash of everything the reviewer's verdict depends on: title, body, all quotes, stored signals."""
+    parts = [node.title, node.body, *(p.quote for p in store.provenance_for(node.id)),
+             str(int(node.confirmed_in_session)), str(node.corroborating_turns)]
+    return hashlib.sha256(chr(31).join(parts).encode("utf-8")).hexdigest()
+
+
 def run_review_pass(store: Store, client: LlmClient, settings: Settings, project_id: str) -> int:
     if not settings.review_enabled:
         return 0
     counts = store.label_counts_by_type(project_id)
     approved = 0
-    for node in store.review_queue(project_id):
+    reviewed = 0
+    for node in store.review_queue(project_id):  # oldest first
         if node.status != "unverified" or node.needs_human or node.type == "Session":
             continue
+        fp = _fingerprint(store, node)
+        if store.get_review_fingerprint(node.id) == fp:
+            continue  # evidence unchanged since the last review: never re-ask
+        if reviewed >= settings.review_max_per_pass:
+            break
+        reviewed += 1
         prov = store.provenance_for(node.id)
         quote = prov[0].quote if prov else ""
         verdict = review_candidate(
@@ -106,6 +123,10 @@ def run_review_pass(store: Store, client: LlmClient, settings: Settings, project
             corroborating_turns=node.corroborating_turns,
             type_precision=_type_precision(counts, node.type),
         ))
+        with store.transaction():
+            if score is not None:
+                store.set_confidence(node.id, score, actor=AUTO_ACTOR)
+            store.record_review(node.id, fp, actor=AUTO_ACTOR)
         if apply_auto_approval(store, settings, node.id, score):
             approved += 1
     return approved

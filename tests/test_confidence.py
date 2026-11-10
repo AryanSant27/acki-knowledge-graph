@@ -58,6 +58,9 @@ def test_score_in_unit_interval_and_calibration():
                                  corroborating_turns=n, type_precision=tp))
         assert 0.0 <= v <= 1.0
     assert compute_confidence(S(reviewer_agrees=True, supports_claim=True)) < 0.85
+    # exactly the documented value at precision 0.0 (no float dust), and it clears 0.85
+    assert compute_confidence(S(reviewer_agrees=True, supports_claim=True, confirmed_in_session=True,
+                                type_precision=0.0)) == 0.85
     assert compute_confidence(S(reviewer_agrees=True, supports_claim=True, confirmed_in_session=True,
                                 corroborating_turns=3, type_precision=1.0)) >= 0.85
 
@@ -156,8 +159,71 @@ def test_type_precision_from_labels(store):
     store.set_override("auto_approve_threshold", "0.89")
     n0 = node(store, title="target0")
     store.set_signals(n0, True, 0)
-    assert run_review_pass(store, Fake(YES), on(), "p1") == 0  # fewer than 5 labels -> default 0.5
     for i in range(5):
         store.record_label(node(store, title=f"L{i}"), "correct")
     assert run_review_pass(store, Fake(YES), on(), "p1") == 1  # 5/5 correct -> precision 1.0
     assert store.get_node(n0).status == "supported"
+    with Store(":memory:") as other:  # no labels -> default precision 0.5 -> 0.875 < 0.89
+        other.set_override("auto_approve_threshold", "0.89")
+        m = other.add_node("p1", "Decision", "t", "b", provenance=P)
+        other.set_signals(m, True, 0)
+        assert run_review_pass(other, Fake(YES), on(), "p1") == 0
+
+
+def _ready(store, title="A", **kw):
+    n = node(store, title=title, **kw)
+    store.set_signals(n, True, 0)
+    return n
+
+
+def test_computed_score_stored_even_when_not_approved(store):
+    plain = node(store, title="B")  # no confirmation: 0.65 + 0.025 = 0.675
+    flagged = node(store, title="C", needs_human=True)
+    run_review_pass(store, Fake(YES), on(), "p1")
+    assert store.get_node(plain).status == "unverified"
+    assert store.get_node(plain).confidence == pytest.approx(0.675)
+    assert store.get_node(flagged).confidence is None  # hard-gated: never scored
+
+
+def test_second_pass_makes_no_llm_calls_for_unchanged_node(store):
+    node(store, title="B")
+    fake = Fake(YES)
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 1
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 1
+
+
+def test_no_answer_is_not_reasked(store):
+    n = _ready(store)
+    no = '{"agrees": false, "supports_claim": false, "note": "no"}'
+    fake = Fake(no)
+    assert run_review_pass(store, fake, on(), "p1") == 0
+    fake.resp = YES
+    assert run_review_pass(store, fake, on(), "p1") == 0
+    assert fake.calls == 1 and store.get_node(n).status == "unverified"
+
+
+def test_changed_provenance_or_signals_trigger_rereview(store):
+    n = node(store, title="B")
+    fake = Fake(YES)
+    run_review_pass(store, fake, on(), "p1")
+    store.add_provenance(n, [Provenance("s1", "t2", "another supporting quote here")])
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 2
+    store.set_signals(n, True, 2)
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 3
+    run_review_pass(store, fake, on(), "p1")
+    assert fake.calls == 3
+
+
+def test_review_cap_limits_calls_oldest_first(store):
+    ids = [node(store, title=f"T{i}") for i in range(5)]
+    fake = Fake(YES)
+    s = Settings(review_enabled=True, review_max_per_pass=2)
+    run_review_pass(store, fake, s, "p1")
+    assert fake.calls == 2
+    assert [store.get_node(i).confidence is not None for i in ids] == [True, True, False, False, False]
+    run_review_pass(store, fake, s, "p1")
+    assert fake.calls == 4

@@ -85,12 +85,29 @@ def review_candidate(client: LlmClient, *, title: str, body: str, quote: str, mo
 
 
 _CONFIRM_RE = re.compile(r"\b(yes|go with|agreed|sounds good|let'?s do|approved)\b")
+_NEGATION_RE = re.compile(r"\b(?:no|not|never|cannot)\b|n't\b")
+_SENTENCE_SPLIT = re.compile(r"[.!?;\n]+")
+_QUESTION_WORDS = frozenset(
+    "why what how which who when where is are do does did can could should would".split()
+)
 
 
 def detect_confirmation(following_user_text: str | None) -> bool:
+    """Keyword heuristic. False for questions (ends with '?' or starts with a question word) and
+    for any sentence where a negation token precedes the first affirmation keyword."""
     if not following_user_text or not following_user_text.strip():
         return False
-    return _CONFIRM_RE.search(normalize_for_match(following_user_text)) is not None
+    text = normalize_for_match(following_user_text)
+    if text.endswith("?"):
+        return False
+    first = _WORD_RE.match(text)
+    if first and first.group(0) in _QUESTION_WORDS:
+        return False
+    for sentence in _SENTENCE_SPLIT.split(text):
+        m = _CONFIRM_RE.search(sentence)
+        if m and not _NEGATION_RE.search(sentence[: m.start()]):
+            return True
+    return False
 
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)

@@ -1,4 +1,4 @@
--- acki_kg schema, version 2 (v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
+-- acki_kg schema, version 3 (v3: review_log; v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS session_queue (
 CREATE TABLE IF NOT EXISTS labels (
     record_id TEXT PRIMARY KEY,
     label TEXT NOT NULL CHECK (label IN ('correct','wrong','noise')),
+    at TEXT NOT NULL
+);
+
+-- One row per reviewed node: fingerprint of the evidence the AI reviewer saw (bounds re-review).
+CREATE TABLE IF NOT EXISTS review_log (
+    record_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
     at TEXT NOT NULL
 );
 

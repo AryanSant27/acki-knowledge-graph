@@ -374,6 +374,7 @@ def test_signals_stored_for_new_and_merged_nodes(store, settings, tmp_path, proj
     path = write_transcript(tmp_path / f"{SID}.jsonl", lines)
     run(store, FakeLlm([GOOD]), settings, path, project)
     dec = store.find_node("p_test", "Decision", "Use SQLite for local store")
+    assert dec.confidence is None  # extractor self-reported confidence is never stored
     assert dec.confirmed_in_session is True  # next user turn after a1 confirms
     assert dec.corroborating_turns == 1  # u1 shares >= 60% of the title words
     alt = store.find_node("p_test", "Alternative", "Postgres")

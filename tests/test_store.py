@@ -365,7 +365,7 @@ def test_v1_database_upgraded_with_new_guards(tmp_path):
     with Store(path) as s:
         names = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {"events_no_replace", "status_history_no_replace", "provenance_no_delete"} <= names
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(2,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]
 
 
 def test_find_node_by_normalized_title_is_project_scoped(store):
@@ -426,3 +426,27 @@ def test_set_confidence(store):
         store.set_confidence(a, 1.5)
     with pytest.raises(ValueError):
         store.set_confidence("n_nope", 0.5)
+
+
+def test_review_log_roundtrip(store):
+    a = _node(store)
+    assert store.get_review_fingerprint(a) is None
+    store.record_review(a, "f1")
+    assert store.get_review_fingerprint(a) == "f1"
+    store.record_review(a, "f2")
+    assert store.get_review_fingerprint(a) == "f2"
+    with pytest.raises(ValueError):
+        store.record_review("n_nope", "x")
+
+
+def test_v2_database_upgraded_with_review_log(tmp_path):
+    path = tmp_path / "v2.db"
+    with Store(path) as s:
+        s._conn.execute("DROP TABLE review_log")
+        s._conn.execute("DELETE FROM schema_version")
+        s._conn.execute("INSERT INTO schema_version VALUES (2)")
+    with Store(path) as s:
+        a = _node(s)
+        s.record_review(a, "f")
+        assert s.get_review_fingerprint(a) == "f"
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(3,)]

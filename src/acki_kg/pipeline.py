@@ -228,7 +228,8 @@ def ingest_session(
             if existing is None:
                 rec.node_id = store.add_node(
                     pid, rec.type, rec.title, rec.body, provenance=[rec.provenance],
-                    confidence=rec.confidence, needs_human=rec.needs_human, actor=ACTOR,
+                    confidence=None,  # extractor self-reported confidence is deliberately unused
+                    needs_human=rec.needs_human, actor=ACTOR,
                 )
                 report.nodes_created += 1
             else:

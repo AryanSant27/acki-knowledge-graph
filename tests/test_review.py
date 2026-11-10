@@ -61,6 +61,9 @@ def test_fenced_json_accepted():
     ("go with option A", True), ("Agreed.", True), ("approved", True),
     ("no, use postgres instead", False), ("yesterday was fine", False), ("", False), ("   ", False),
     (None, False),
+    ("No, I haven't agreed to that", False), ("is that approved?", False), ("Why did you say yes?", False),
+    ("yes?", False), ("No, go with the other one", False), ("Not agreed", False), ("never approved", False),
+    ("Yes, go with that", True), ("sounds good, let's do it", True), ("agreed.", True), ("Yes — approved", True),
 ])
 def test_detect_confirmation(text, expected):
     assert detect_confirmation(text) is expected

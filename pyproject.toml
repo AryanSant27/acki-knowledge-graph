@@ -6,10 +6,10 @@ build-backend = "setuptools.build_meta"
 name = "acki-kg"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2.6", "pydantic-settings>=2.2", "mcp>=1.2,<2"]
+dependencies = ["pydantic>=2.6", "pydantic-settings>=2.2", "mcp>=1.2,<2", "starlette>=0.37", "uvicorn>=0.29"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx>=0.27"]
 
 [project.scripts]
 acki = "acki_kg.cli:main"
@@ -19,7 +19,10 @@ acki-mcp = "acki_kg.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-acki_kg = ["schema.sql"]
+acki_kg = ["schema.sql", "viewer/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+  "ignore:Using .httpx. with .starlette.testclient.",
+]

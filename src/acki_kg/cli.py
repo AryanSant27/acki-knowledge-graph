@@ -337,6 +337,10 @@ def _parser() -> argparse.ArgumentParser:
         sp = evsub.add_parser(name, help=text)
         sp.add_argument("--n", type=int, default=25, help="sample size (default 25)")
     evsub.add_parser("report", help="precision report; tightens the threshold if the audit demands it")
+    vw = sub.add_parser("view", help="open the local graph viewer in your browser")
+    vw.add_argument("--port", type=int, default=None, help="port to listen on (default: a free one)")
+    vw.add_argument("--no-open", action="store_true", help="do not open the browser")
+    vw.add_argument("--idle-timeout", type=int, default=60, help="stop after N idle minutes (0 = never; default 60)")
     sub.add_parser("setup", help="create the database and print plugin install instructions")
     sub.add_parser("enqueue", help="SessionEnd hook: queue the session from hook JSON on stdin")
     return p
@@ -361,6 +365,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         return _cmd_enqueue(settings)
     settings = get_settings()
+    if args.command == "view":
+        from .viewer.server import run_view
+
+        return run_view(settings, port=args.port, open_browser=not args.no_open, idle_timeout_min=args.idle_timeout)
     if args.command == "ingest":
         if args.session_id and args.all:
             print("use either a session id or --all, not both")

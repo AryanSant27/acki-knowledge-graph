@@ -56,16 +56,28 @@ def compute_confidence(s: Signals) -> float | None:
     return round(min(1.0, max(0.0, score)), 6)
 
 
+def _unit(val: object) -> float | None:
+    """``val`` as a finite float within [0, 1], else None."""
+    try:
+        f = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and 0.0 <= f <= 1.0 else None
+
+
 def effective_threshold(store: Store, settings: Settings) -> float:
-    """max(configured threshold, stored override); a malformed override is ignored."""
-    threshold = settings.auto_approve_threshold
+    """max(configured threshold, stored override).
+
+    A malformed, non-finite or out-of-range override is ignored. A configured threshold that is
+    not a finite number in [0, 1] (only possible if validation was bypassed) yields 1.0, the
+    strictest value; apply_auto_approval refuses to approve anything in that case.
+    """
+    base = _unit(settings.auto_approve_threshold)
+    threshold = 1.0 if base is None else base
     raw = store.get_override("auto_approve_threshold")
     if raw is not None:
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            return threshold
-        if math.isfinite(val):
+        val = _unit(raw)
+        if val is not None:
             threshold = max(threshold, val)
     return threshold
 
@@ -73,10 +85,12 @@ def effective_threshold(store: Store, settings: Settings) -> float:
 def apply_auto_approval(store: Store, settings: Settings, node_id: str, score: float | None) -> bool:
     if not settings.review_enabled or score is None:
         return False
+    if _unit(settings.auto_approve_threshold) is None or _unit(score) is None:
+        return False  # fail closed on a bad threshold or a non-finite/out-of-range score
     node = store.get_node(node_id)
     if node is None or node.needs_human or node.status != "unverified":
         return False
-    if score < effective_threshold(store, settings):
+    if not score >= effective_threshold(store, settings):
         return False
     with store.transaction():
         store.set_confidence(node_id, score, actor=AUTO_ACTOR)

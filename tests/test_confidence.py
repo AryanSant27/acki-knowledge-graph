@@ -227,3 +227,50 @@ def test_review_cap_limits_calls_oldest_first(store):
     assert [store.get_node(i).confidence is not None for i in ids] == [True, True, False, False, False]
     run_review_pass(store, fake, s, "p1")
     assert fake.calls == 4
+
+
+# ---- fail-closed threshold handling (final review, item 1) -------------------
+
+NAN, INF = float("nan"), float("inf")
+
+
+def test_effective_threshold_ignores_out_of_range_and_nonfinite_override(store):
+    s = on()
+    for bad in ("nan", "-1", "2", "1.5", "-inf", "inf", "NaN"):
+        store.set_override("auto_approve_threshold", bad)
+        assert effective_threshold(store, s) == 0.85, bad
+    store.set_override("auto_approve_threshold", "1.0")
+    assert effective_threshold(store, s) == 1.0
+
+
+@pytest.mark.parametrize("base", [NAN, -1.0, 2.0, INF, -INF])
+def test_effective_threshold_bad_base_is_strictest(store, base):
+    s = Settings.model_construct(review_enabled=True, auto_approve_threshold=base)  # bypasses validation
+    t = effective_threshold(store, s)
+    assert t == 1.0
+
+
+@pytest.mark.parametrize("base", [NAN, -1.0, 2.0, INF, -INF])
+@pytest.mark.parametrize("override", [None, "nan", "-1", "2", "inf"])
+def test_apply_auto_approval_never_approves_with_bad_threshold(store, base, override):
+    n = node(store)
+    if override is not None:
+        store.set_override("auto_approve_threshold", override)
+    s = Settings.model_construct(review_enabled=True, auto_approve_threshold=base)
+    for score in (0.0, 0.5, 0.9, 1.0):
+        assert apply_auto_approval(store, s, n, score) is False
+    assert store.get_node(n).status == "unverified"
+
+
+@pytest.mark.parametrize("override", ["nan", "-1", "-inf"])
+def test_bad_override_does_not_lower_valid_threshold(store, override):
+    n = node(store)
+    store.set_override("auto_approve_threshold", override)
+    assert apply_auto_approval(store, on(), n, 0.5) is False
+    assert store.get_node(n).status == "unverified"
+
+
+@pytest.mark.parametrize("score", [NAN, INF, -INF])
+def test_apply_auto_approval_rejects_nonfinite_score(store, score):
+    n = node(store)
+    assert apply_auto_approval(store, on(), n, score) is False

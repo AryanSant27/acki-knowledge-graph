@@ -13,6 +13,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 acki = "acki_kg.cli:main"
+acki-mcp = "acki_kg.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

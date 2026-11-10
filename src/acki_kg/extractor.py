@@ -5,12 +5,11 @@ The prompt offers only in-session edge types; MADE_IN is added by the pipeline, 
 from __future__ import annotations
 
 import dataclasses
-import json
-import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .jsonparse import ParseError, parse_json_model
 from .llm import LlmClient
 from .prompts import EXTRACT_SYSTEM, render_extract_prompt
 from .types import Turn
@@ -97,27 +96,6 @@ def chunk_turns(turns: list[Turn], max_chars: int) -> list[list[Turn]]:
     return chunks
 
 
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-def _parse(raw: str) -> ExtractionResult:
-    text = raw.strip()
-    candidates = [text]
-    m = _FENCE.search(text)
-    if m:
-        candidates.append(m.group(1).strip())
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        candidates.append(text[a : b + 1])
-    err: Exception | None = None
-    for c in candidates:
-        try:
-            return ExtractionResult.model_validate(json.loads(c))
-        except (json.JSONDecodeError, ValidationError) as e:
-            err = err or e
-    raise err  # type: ignore[misc]
-
-
 def extract_chunk(client: LlmClient, chunk: list[Turn], model: str) -> ExtractionResult:
     if not chunk:
         return ExtractionResult(records=[], edges=[])
@@ -126,7 +104,7 @@ def extract_chunk(client: LlmClient, chunk: list[Turn], model: str) -> Extractio
     for _ in range(2):
         raw = client.complete(prompt, system=EXTRACT_SYSTEM, model=model)
         try:
-            return _parse(raw)
-        except (json.JSONDecodeError, ValidationError) as e:
+            return parse_json_model(raw, ExtractionResult)
+        except ParseError as e:
             last = e
     raise ExtractionError(f"invalid extractor output after retry: {last}")

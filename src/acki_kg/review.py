@@ -5,12 +5,12 @@ verdict; it can never set status. Invalid output after one retry counts as "disa
 """
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
+from .jsonparse import ParseError, parse_json_model
 from .llm import LlmClient
 from .quotes import normalize_for_match
 from .types import Turn
@@ -48,27 +48,6 @@ def render_review_prompt(title: str, body: str, quote: str) -> str:
     )
 
 
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-def _parse(raw: str) -> _VerdictModel:
-    text = raw.strip()
-    candidates = [text]
-    m = _FENCE.search(text)
-    if m:
-        candidates.append(m.group(1).strip())
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        candidates.append(text[a : b + 1])
-    err: Exception | None = None
-    for c in candidates:
-        try:
-            return _VerdictModel.model_validate(json.loads(c))
-        except (json.JSONDecodeError, ValidationError) as e:
-            err = err or e
-    raise err  # type: ignore[misc]
-
-
 def review_candidate(client: LlmClient, *, title: str, body: str, quote: str, model: str) -> Verdict:
     prompt = render_review_prompt(title, body, quote)
     for _ in range(2):
@@ -77,8 +56,8 @@ def review_candidate(client: LlmClient, *, title: str, body: str, quote: str, mo
         except Exception:  # noqa: BLE001 - an unreachable reviewer must never approve
             continue
         try:
-            v = _parse(raw)
-        except (json.JSONDecodeError, ValidationError):
+            v = parse_json_model(raw, _VerdictModel)
+        except ParseError:
             continue
         return Verdict(v.agrees, v.supports_claim, v.note)
     return Verdict(False, False, "invalid reviewer output; left for human review")

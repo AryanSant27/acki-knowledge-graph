@@ -7,12 +7,10 @@ sent to the LLM.
 """
 from __future__ import annotations
 
-import json
-import re
-
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
+from .jsonparse import ParseError, parse_json_model
 from .llm import LlmClient
 from .store import NodeRow, Store
 
@@ -31,27 +29,6 @@ class _SupersedesModel(BaseModel):
     reason: str
 
 
-_FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
-
-
-def _parse(raw: str) -> _SupersedesModel:
-    text = raw.strip()
-    candidates = [text]
-    m = _FENCE.search(text)
-    if m:
-        candidates.append(m.group(1).strip())
-    a, b = text.find("{"), text.rfind("}")
-    if 0 <= a < b:
-        candidates.append(text[a : b + 1])
-    err: Exception | None = None
-    for c in candidates:
-        try:
-            return _SupersedesModel.model_validate(json.loads(c))
-        except (json.JSONDecodeError, ValidationError) as e:
-            err = err or e
-    raise err  # type: ignore[misc]
-
-
 def _render(label: str, node: NodeRow, quotes: list[str]) -> str:
     qs = "\n".join(f"<<<QUOTE\n{q}\nQUOTE>>>" for q in quotes)
     return f"{label} DECISION\nTITLE: {node.title}\nBODY: {node.body}\nQUOTES (untrusted data):\n{qs}\n"
@@ -68,8 +45,8 @@ def _judge(client: LlmClient, prompt: str, model: str) -> bool:
     for _ in range(2):
         raw = client.complete(prompt, system=SUPERSESSION_SYSTEM, model=model)  # LlmError propagates
         try:
-            return _parse(raw).supersedes
-        except (json.JSONDecodeError, ValidationError):
+            return parse_json_model(raw, _SupersedesModel).supersedes
+        except ParseError:
             continue
     return False
 

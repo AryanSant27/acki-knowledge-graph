@@ -49,7 +49,7 @@ def render_extract_prompt(chunk: list[Turn]) -> str:
 
 
 # Characters some readers treat as line breaks that json.dumps(ensure_ascii=False) leaves raw.
-_EXTRA_BREAKS = {"\u0085": "\\u0085", " ": "\\u2028", " ": "\\u2029"}
+_EXTRA_BREAKS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
 
 
 def untrusted_json(obj: Any) -> str:

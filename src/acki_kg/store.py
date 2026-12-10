@@ -478,6 +478,19 @@ class Store:
         node = self.get_node(record_id)
         return (node.created_at if node else ""), False
 
+    def turns_without_time(self) -> list[tuple[str, str]]:
+        """(session_id, turn_uuid) of sources whose conversation time is unknown."""
+        return [(r[0], r[1]) for r in self._conn.execute(
+            "SELECT DISTINCT session_id, turn_uuid FROM provenance WHERE said_at IS NULL")]
+
+    def set_said_at(self, session_id: str, turn_uuid: str, said_at: str) -> int:
+        """Fill an unknown conversation time. Never overwrites one."""
+        with self.transaction():
+            return self._conn.execute(
+                "UPDATE provenance SET said_at = ? WHERE session_id = ? AND turn_uuid = ? AND said_at IS NULL",
+                (said_at, session_id, turn_uuid),
+            ).rowcount
+
     def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
         """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.
 

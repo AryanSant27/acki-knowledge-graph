@@ -116,3 +116,35 @@ def test_supersession_points_from_later_to_earlier_in_any_ingest_order(tmp_path,
     assert not store.find_edge("p", older, "SUPERSEDES", newer)
     history = [v.title for v in Retrieval(store).get_decision_history("p", newer)]
     assert history == ["Use Redis", "Switch to write-through caching"]
+
+
+from acki_kg import cli
+from test_cli import env, open_store, write_session  # noqa: F401 - env is a fixture
+
+
+def test_ingest_fills_missing_times_without_an_llm(env, monkeypatch):
+    write_session(env.projects / "x", "s1", env.work)
+    with open_store(env) as s:
+        s.add_node(env.pid, "Decision", "Redis", "b",
+                   provenance=[Provenance("s1", "s1-a1", "we chose redis for caching")])
+    monkeypatch.setattr(cli, "make_client", lambda s: pytest.fail("no LLM needed"))
+    assert cli.main(["ingest"]) == 0
+    with open_store(env) as s:
+        assert s.turns_without_time() == []
+
+
+def test_queued_sessions_run_oldest_first(env, monkeypatch, capsys):
+    for sid, when in (("aaa", "2026-11-18T10:00:00Z"), ("bbb", "2026-11-03T10:00:00Z")):
+        path = write_session(env.projects / "x", sid, env.work)
+        text = path.read_text(encoding="utf-8")
+        assert "2026-11-10T10:00:00Z" in text
+        path.write_text(text.replace("2026-11-10T10:00:00Z", when), encoding="utf-8")
+
+    class Empty:
+        def complete(self, prompt, *, system, model):
+            return '{"records": [], "edges": []}'
+
+    monkeypatch.setattr(cli, "make_client", lambda s: Empty())
+    assert cli.main(["ingest", "--all"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("bbb: ok") < out.index("aaa: ok")

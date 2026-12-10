@@ -24,6 +24,7 @@ Claude Code gives plugin `SessionEnd` hooks a 1.5 s budget, and a plugin cannot 
 - The hook only **enqueues**: it reads the hook JSON from stdin, records the session, never calls an LLM and prints nothing.
 - Nothing runs unprompted. Only an explicit `acki ingest` drains the queue (`acki ingest <session_id>` for one session, `acki ingest --all` to also backfill never-seen transcripts). Extraction uses `claude -p`; those runs set `ACKI_INTERNAL=1` so the hook ignores them.
 - `acki status` shows the queue, last run, record counts and review backlog.
+- Decisions are ordered by when they were said, not when they were ingested.
 
 ## Duels
 

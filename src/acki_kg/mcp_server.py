@@ -33,7 +33,8 @@ def _record(v: RecordView) -> dict[str, Any]:
     return {
         "id": v.id, "type": v.type, "title": v.title, "body": v.body, "status": v.status,
         "confidence": v.confidence,
-        "provenance": [{"session_id": p.session_id, "turn_uuid": p.turn_uuid, "quote": p.quote} for p in v.provenance],
+        "provenance": [{"session_id": p.session_id, "turn_uuid": p.turn_uuid, "quote": p.quote,
+                        "said_at": p.said_at} for p in v.provenance],
         "labels": list(v.labels), "untrusted": True,
     }
 

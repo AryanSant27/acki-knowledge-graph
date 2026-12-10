@@ -212,8 +212,8 @@ class Retrieval:
                         parent = work[-1][0]
                         best[parent] = max(best[parent], depths[node])
 
-        # created_at can tie at clock resolution, so chain depth breaks ties (superseder after superseded).
-        ordered = sorted(found.values(), key=lambda n: (n.created_at, depths[n.id], n.id))
+        # conversation time (ingest time if unknown); chain depth breaks ties (superseder after superseded)
+        ordered = sorted(found.values(), key=lambda n: (self._store.record_time(n.id)[0], depths[n.id], n.id))
         return [self._view(n) for n in ordered]
 
     def assemble_task_context(self, project_id: str, task: str, *, token_budget: int) -> ContextPackage:

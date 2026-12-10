@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 from .config import Settings, get_settings
 from .project import Project, resolve_project
 from .store import Store
-from .types import DUEL_SESSION_PREFIX
+from .types import DUEL_SESSION_PREFIX, is_duel_session, to_utc
 
 if TYPE_CHECKING:  # pragma: no cover
     from .duel import Duel
@@ -159,8 +159,52 @@ def _backfill(store: Store, settings: Settings) -> int:
     return added
 
 
+def _fill_conversation_times(store: Store, settings: Settings) -> int:
+    """Date sources ingested before times were recorded, from transcripts and duels that still exist."""
+    from .duel import DuelError, read_duel
+    from .reader import read_transcript
+    from .reviewloop import find_transcript
+
+    wanted: dict[str, set[str]] = {}
+    for sid, turn in store.turns_without_time():
+        wanted.setdefault(sid, set()).add(turn)
+    filled = 0
+    for sid, turns in wanted.items():
+        times: dict[str, str | None] = {}
+        try:
+            if is_duel_session(sid):
+                duel = read_duel(Path(settings.duel_sessions_dir) / sid.removeprefix(DUEL_SESSION_PREFIX))
+                times = {m.event_id: m.said_at for m in duel.messages}
+                times[duel.topic_event_id] = duel.opened_at
+                if duel.closed_event_id:
+                    times[duel.closed_event_id] = duel.closed_at
+            else:
+                path = find_transcript(store, sid, Path(settings.claude_projects_dir))
+                if path is not None:
+                    times = {t.uuid: to_utc(t.timestamp) for t in read_transcript(path).turns}
+        except (OSError, ValueError, DuelError) as exc:
+            log.warning("could not date records of %s (%s)", sid, type(exc).__name__)
+            continue
+        for turn in turns:
+            if times.get(turn):
+                filled += store.set_said_at(sid, turn, times[turn])
+    return filled
+
+
+def _started_at(store: Store, session_id: str) -> str:
+    """First timestamp of a queued session; sessions without a readable one sort last."""
+    from .reader import read_session_meta
+
+    queued = store.queued_session(session_id)
+    try:
+        return to_utc(read_session_meta(Path(queued.transcript_path)).first_ts) or "9999"
+    except (OSError, ValueError):
+        return "9999"
+
+
 def _cmd_ingest(settings: Settings, session_id: str | None, backfill_all: bool) -> int:
     with _open_store(settings) as store:
+        _fill_conversation_times(store, settings)
         if session_id:
             q = store.queued_session(session_id)
             if q is None:
@@ -182,6 +226,7 @@ def _cmd_ingest(settings: Settings, session_id: str | None, backfill_all: bool) 
                 n = _backfill(store, settings)
                 print(f"backfill: queued {n} session(s) never ingested")
             ids = [q.session_id for q in store.pending_sessions()]
+            ids.sort(key=lambda sid: _started_at(store, sid))  # oldest conversation first
 
         waiting, bad = ([], []) if session_id else _waiting_duels(store, settings)
         if not ids and not waiting and not bad:
@@ -275,6 +320,7 @@ def _waiting_duels(store: Store, settings: Settings) -> tuple[list[Duel], list[s
             continue
         if duel.finished:
             waiting.append(duel)
+    waiting.sort(key=lambda d: d.opened_at or "9999")
     return waiting, bad
 
 

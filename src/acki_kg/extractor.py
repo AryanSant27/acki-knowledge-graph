@@ -96,13 +96,14 @@ def chunk_turns(turns: list[Turn], max_chars: int) -> list[list[Turn]]:
     return chunks
 
 
-def extract_chunk(client: LlmClient, chunk: list[Turn], model: str) -> ExtractionResult:
+def extract_chunk(client: LlmClient, chunk: list[Turn], model: str, *,
+                  system: str = EXTRACT_SYSTEM, preface: str = "") -> ExtractionResult:
     if not chunk:
         return ExtractionResult(records=[], edges=[])
-    prompt = render_extract_prompt(chunk)
+    prompt = preface + render_extract_prompt(chunk)
     last: Exception | None = None
     for _ in range(2):
-        raw = client.complete(prompt, system=EXTRACT_SYSTEM, model=model)
+        raw = client.complete(prompt, system=system, model=model)
         try:
             return parse_json_model(raw, ExtractionResult)
         except ParseError as e:

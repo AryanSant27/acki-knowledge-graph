@@ -22,6 +22,7 @@ from .config import Settings
 from .extractor import chunk_turns, extract_chunk
 from .llm import LlmClient, LlmError
 from .project import Project
+from .prompts import EXTRACT_SYSTEM
 from .quotes import normalize_for_match, validate_quote
 from .review import signals_for
 from .reader import read_session_meta, read_transcript
@@ -121,7 +122,10 @@ def _evidence_ok(quote: str, turn_uuid: str, chunk_uuids: set[str],
 
 
 def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str,
-             masked_turns: list[Turn], flagged_turns: set[str]) -> _Extracted:
+             masked_turns: list[Turn], flagged_turns: set[str], *, system: str = EXTRACT_SYSTEM,
+             preface: str = "", seed: dict[str, _Record] | None = None,
+             drop_types: frozenset[str] = frozenset()) -> _Extracted:
+    """``seed`` are records the model may link to by local id but cannot replace."""
     out = _Extracted()
     masked_text: dict[str, list[str]] = {}
     for t in masked_turns:
@@ -131,9 +135,11 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
         if not chunk:
             continue
         chunk_uuids = {t.uuid for t in chunk}
-        res = extract_chunk(client, chunk, settings.extractor_model)
-        local: dict[str, _Record] = {}
+        res = extract_chunk(client, chunk, settings.extractor_model, system=system, preface=preface)
+        local: dict[str, _Record] = dict(seed or {})
         for r in res.records:
+            if r.type in drop_types:
+                continue
             if not _evidence_ok(r.quote, r.turn_uuid, chunk_uuids, masked_text, min_chars):
                 out.rejected += 1
                 continue
@@ -210,8 +216,6 @@ def ingest_session(
         f"from {meta.first_ts or '?'} to {meta.last_ts or '?'}"
     )
 
-    new_decisions: list[str] = []
-
     # ---- one write transaction ---------------------------------------------
     with store.transaction():
         if store.get_cursor(session_id) != cursor:
@@ -228,42 +232,7 @@ def ingest_session(
         else:
             session_node = sess.id
 
-        for rec in extracted.records:
-            existing = store.find_node(pid, rec.type, rec.title)
-            if existing is None:
-                rec.node_id = store.add_node(
-                    pid, rec.type, rec.title, rec.body, provenance=[rec.provenance],
-                    confidence=None,  # extractor self-reported confidence is deliberately unused
-                    needs_human=rec.needs_human, actor=ACTOR,
-                )
-                report.nodes_created += 1
-                if rec.type == "Decision":
-                    new_decisions.append(rec.node_id)
-            else:
-                rec.node_id = existing.id
-                store.add_provenance(existing.id, [rec.provenance], actor=ACTOR)
-                if rec.needs_human and not existing.needs_human:
-                    store.mark_needs_human(existing.id, reason="merged evidence from a flagged turn", actor=ACTOR)
-            confirmed, corroborating = signals_for(rec.title, rec.provenance.turn_uuid, masked_turns)
-            prior = store.get_node(rec.node_id)
-            if prior is not None:  # merged evidence only ever adds signal
-                confirmed = confirmed or prior.confirmed_in_session
-                corroborating = max(corroborating, prior.corroborating_turns)
-            store.set_signals(rec.node_id, confirmed, corroborating, actor=ACTOR)
-            if rec.needs_human:
-                report.flagged_records += 1
-            report.edges_created += _upsert_edge(store, pid, rec.node_id, "MADE_IN", session_node, rec.provenance)
-
-        for e in extracted.edges:
-            assert e.src.node_id is not None and e.dst.node_id is not None
-            if e.src.node_id == e.dst.node_id:
-                continue  # both endpoints deduped into the same node
-            report.edges_created += _upsert_edge(store, pid, e.src.node_id, e.type, e.dst.node_id, e.provenance)
-            if e.flagged:
-                for nid in (e.src.node_id, e.dst.node_id):
-                    node = store.get_node(nid)
-                    if node is not None and not node.needs_human:
-                        store.mark_needs_human(nid, reason="edge evidence from a flagged turn", actor=ACTOR)
+        new_decisions = _write_extracted(store, pid, session_node, extracted, masked_turns, report)
 
         store.set_cursor(session_id, read.next_line)
 
@@ -271,14 +240,62 @@ def ingest_session(
 
     # ---- supersession proposals: after commit, so LLM calls never hold the write lock ----
     try:
-        for decision_id in new_decisions:
-            try:
-                find_supersession_candidates(store, counting, settings, pid, decision_id)
-            except LlmError as exc:  # ingest is already committed; store errors propagate
-                log.warning("supersession pass failed for %s: %s", decision_id, exc)
+        _propose_supersessions(store, counting, settings, pid, new_decisions)
     finally:
         report.llm_calls = counting.calls
     return report
+
+
+def _write_extracted(store: Store, pid: str, session_node: str, extracted: _Extracted,
+                     masked_turns: list[Turn], report: IngestReport) -> list[str]:
+    """Write records and edges; returns the new Decision ids. Call inside ``store.transaction()``."""
+    new_decisions: list[str] = []
+    for rec in extracted.records:
+        existing = store.find_node(pid, rec.type, rec.title)
+        if existing is None:
+            rec.node_id = store.add_node(
+                pid, rec.type, rec.title, rec.body, provenance=[rec.provenance],
+                confidence=None,  # extractor self-reported confidence is deliberately unused
+                needs_human=rec.needs_human, actor=ACTOR,
+            )
+            report.nodes_created += 1
+            if rec.type == "Decision":
+                new_decisions.append(rec.node_id)
+        else:
+            rec.node_id = existing.id
+            store.add_provenance(existing.id, [rec.provenance], actor=ACTOR)
+            if rec.needs_human and not existing.needs_human:
+                store.mark_needs_human(existing.id, reason="merged evidence from a flagged turn", actor=ACTOR)
+        confirmed, corroborating = signals_for(rec.title, rec.provenance.turn_uuid, masked_turns)
+        prior = store.get_node(rec.node_id)
+        if prior is not None:  # merged evidence only ever adds signal
+            confirmed = confirmed or prior.confirmed_in_session
+            corroborating = max(corroborating, prior.corroborating_turns)
+        store.set_signals(rec.node_id, confirmed, corroborating, actor=ACTOR)
+        if rec.needs_human:
+            report.flagged_records += 1
+        report.edges_created += _upsert_edge(store, pid, rec.node_id, "MADE_IN", session_node, rec.provenance)
+
+    for e in extracted.edges:
+        assert e.src.node_id is not None and e.dst.node_id is not None
+        if e.src.node_id == e.dst.node_id:
+            continue  # both endpoints deduped into the same node
+        report.edges_created += _upsert_edge(store, pid, e.src.node_id, e.type, e.dst.node_id, e.provenance)
+        if e.flagged:
+            for nid in (e.src.node_id, e.dst.node_id):
+                node = store.get_node(nid)
+                if node is not None and not node.needs_human:
+                    store.mark_needs_human(nid, reason="edge evidence from a flagged turn", actor=ACTOR)
+    return new_decisions
+
+
+def _propose_supersessions(store: Store, client: LlmClient, settings: Settings, pid: str,
+                           decision_ids: list[str]) -> None:
+    for decision_id in decision_ids:
+        try:
+            find_supersession_candidates(store, client, settings, pid, decision_id)
+        except LlmError as exc:  # ingest is already committed; store errors propagate
+            log.warning("supersession pass failed for %s: %s", decision_id, exc)
 
 
 def _upsert_edge(store: Store, pid: str, src: str, type_: EdgeType, dst: str, prov: Provenance) -> int:

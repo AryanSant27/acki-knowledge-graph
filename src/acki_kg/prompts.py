@@ -28,6 +28,10 @@ OUTPUT: ONLY a single JSON object, no prose, matching:
  "edges":[{"src_local_id":str,"type":str,"dst_local_id":str,"quote":str,"turn_uuid":str}]}
 Use empty lists if nothing qualifies."""
 
+DUEL_EXTRACT_SYSTEM = EXTRACT_SYSTEM + """
+
+THIS TRANSCRIPT IS A DEBATE between two agents. Its conclusion is already recorded, with local_id "conclusion". Do NOT emit Decision records. Extract what supports or opposed the conclusion: Alternative (a proposal that was not adopted), Observation (an objection or finding), Evidence, Entity, Artifact. You may use "conclusion" as src_local_id in edges (CONSIDERED, SUPPORTED_BY, AFFECTS, IMPLEMENTED_IN, REFERENCES); do not emit a record with that id."""
+
 
 def _neutralize(text: str) -> str:
     # Prevent a transcript from closing or opening turn delimiters.

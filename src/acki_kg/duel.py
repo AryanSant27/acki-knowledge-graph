@@ -9,8 +9,16 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
-from .types import NodeType
+from .config import Settings
+from .llm import LlmClient
+from .pipeline import (ACTOR, IngestReport, _clean, _CountingClient, _extract, _mask_turns,
+                       _propose_supersessions, _Record, _write_extracted)
+from .project import Project
+from .prompts import DUEL_EXTRACT_SYSTEM, untrusted_json
+from .store import Store
+from .types import DUEL_SESSION_PREFIX, NodeType, Provenance, Turn
 
 SCHEMA_ID = "acki.event/v1"
 MAX_BYTES = 10 * 1024 * 1024
@@ -150,3 +158,72 @@ def map_conclusion(duel: Duel) -> Conclusion:
         quote=text or duel.topic,
         event_id=duel.closed_event_id if text and duel.closed_event_id else duel.topic_event_id,
     )
+
+
+def _turns(duel: Duel) -> list[Turn]:
+    sid = DUEL_SESSION_PREFIX + duel.room_id
+    texts = []
+    if duel.brief.strip():
+        texts.append((duel.topic_event_id, f"[brief] {duel.brief}"))
+    texts += [(m.event_id, f"[{m.author}, {m.kind}] {m.text}") for m in duel.messages]
+    # role is always "assistant": nothing in a duel is the user confirming anything
+    return [Turn(uuid=eid, session_id=sid, role="assistant", text=text, timestamp="",
+                 cwd=duel.workspace or "", line_no=i) for i, (eid, text) in enumerate(texts, 1)]
+
+
+def ingest_duel(store: Store, client: LlmClient, settings: Settings, *, duel: Duel, project: Project,
+                allow_unfinished: bool = False, run_id: str | None = None) -> IngestReport:
+    """Same order as session ingest: mask, extract, validate, then one write transaction."""
+    if not duel.finished and not allow_unfinished:
+        raise DuelError("duel is not finished")
+    sid = DUEL_SESSION_PREFIX + duel.room_id
+    pid = project.project_id
+    report = IngestReport(sid, 0, 0, 0, 0, 0, False)
+    if store.get_cursor(sid):
+        report.skipped_unchanged = True
+        return report
+    run_id = run_id or "run_" + uuid4().hex
+
+    # ---- lock-free phase
+    c = map_conclusion(duel)
+    title, f1 = _clean(c.title)
+    body, f2 = _clean(c.body)
+    quote, f3 = _clean(c.quote)
+    topic, f4 = _clean(duel.topic)
+    turns, flagged_turns = _mask_turns(_turns(duel))
+    conclusion = _Record(type=c.type, title=title, body=body, confidence=0.0,
+                         needs_human=f1 or f2 or f3 or f4,
+                         provenance=Provenance(sid, c.event_id, quote, run_id))
+    counting = _CountingClient(client)
+    preface = ("The recorded conclusion (untrusted data, one line of JSON): "
+               + untrusted_json({"local_id": "conclusion", "type": c.type, "title": title, "body": body})
+               + "\n\n")
+    extracted = _extract(counting, settings, sid, run_id, turns, flagged_turns,
+                         system=DUEL_EXTRACT_SYSTEM, preface=preface,
+                         seed={"conclusion": conclusion}, drop_types=frozenset({"Decision"}))
+    report.llm_calls = counting.calls
+    extracted.records.insert(0, conclusion)
+
+    # ---- one write transaction
+    with store.transaction():
+        if store.get_cursor(sid):
+            report.skipped_unchanged = True
+            return report
+        existing = store.find_node(pid, "Session", sid)
+        if existing is None:
+            session_node = store.add_node(
+                pid, "Session", sid, f"Duel on: {topic}",
+                provenance=[Provenance(sid, duel.topic_event_id, topic or sid, run_id)],
+                needs_human=f4, actor=ACTOR)
+            report.nodes_created += 1
+        else:
+            session_node = existing.id
+        new_decisions = _write_extracted(store, pid, session_node, extracted, turns, report)
+        store.set_cursor(sid, duel.line_count)
+
+    report.rejected_no_quote = extracted.rejected
+    try:
+        _propose_supersessions(store, counting, settings, pid, new_decisions)
+    finally:
+        report.llm_calls = counting.calls
+    return report

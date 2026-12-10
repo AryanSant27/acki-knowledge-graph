@@ -1,4 +1,4 @@
--- acki_kg schema, version 4 (v4: labels.source; v3: review_log; v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
+-- acki_kg schema, version 6 (v6: provenance.said_at; v4: labels.source; v3: review_log; v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS provenance (
     session_id TEXT NOT NULL,
     turn_uuid TEXT NOT NULL,
     quote TEXT NOT NULL,
-    extractor_run_id TEXT
+    extractor_run_id TEXT,
+    said_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_provenance_record ON provenance(record_id);
 

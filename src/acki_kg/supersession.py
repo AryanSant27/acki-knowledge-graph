@@ -61,7 +61,6 @@ def find_supersession_candidates(
     new = store.get_node(new_decision_id)
     if new is None or new.project_id != project_id or new.type != "Decision" or new.needs_human:
         return []
-    new_prov = store.provenance_for(new.id)
     created: list[str] = []
     judged = 0
     for old in store.decisions_sharing_entity(project_id, new.id):
@@ -73,11 +72,17 @@ def find_supersession_candidates(
                 or store.find_edge(project_id, old.id, "SUPERSEDES", new.id)):
             continue
         judged += 1
-        prompt = render_prompt(new, [p.quote for p in new_prov], old,
-                               [p.quote for p in store.provenance_for(old.id)])
+        newer, older = new, old
+        new_at, new_known = store.record_time(new.id)
+        old_at, old_known = store.record_time(old.id)
+        if new_known and old_known and old_at > new_at:
+            newer, older = old, new  # ingested out of order: what was said later is the newer one
+        newer_prov = store.provenance_for(newer.id)
+        prompt = render_prompt(newer, [p.quote for p in newer_prov], older,
+                               [p.quote for p in store.provenance_for(older.id)])
         if _judge(client, prompt, settings.extractor_model):
             created.append(store.add_edge(
-                project_id, new.id, "SUPERSEDES", old.id, provenance=new_prov,
+                project_id, newer.id, "SUPERSEDES", older.id, provenance=newer_prov,
                 status="unverified", actor="system",
             ))
     return created

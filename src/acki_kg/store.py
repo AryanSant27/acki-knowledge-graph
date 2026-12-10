@@ -30,7 +30,7 @@ from acki_kg.quotes import normalize_for_match
 from acki_kg.scanner import scan
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -217,6 +217,21 @@ class Store:
                 raise
             else:
                 self._conn.execute("COMMIT")
+        has_provenance = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='provenance'"
+        ).fetchone()
+        if has_provenance and not self._provenance_has_said_at():
+            # v6: provenance.said_at, added the same way as labels.source above.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._provenance_has_said_at():
+                    self._conn.execute("ALTER TABLE provenance ADD COLUMN said_at TEXT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
         # schema.sql is idempotent (IF NOT EXISTS everywhere), so re-running it on an
         # older database adds the objects introduced since that version.
         sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -229,6 +244,9 @@ class Store:
 
     def _labels_has_source(self) -> bool:
         return "source" in {r[1] for r in self._conn.execute("PRAGMA table_info(labels)")}
+
+    def _provenance_has_said_at(self) -> bool:
+        return "said_at" in {r[1] for r in self._conn.execute("PRAGMA table_info(provenance)")}
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -270,9 +288,9 @@ class Store:
 
     def _insert_provenance(self, record_id: str, provenance: list[Provenance]) -> None:
         self._conn.executemany(
-            "INSERT INTO provenance(record_id, session_id, turn_uuid, quote, extractor_run_id) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [(record_id, p.session_id, p.turn_uuid, p.quote, p.extractor_run_id) for p in provenance],
+            "INSERT INTO provenance(record_id, session_id, turn_uuid, quote, extractor_run_id, said_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(record_id, p.session_id, p.turn_uuid, p.quote, p.extractor_run_id, p.said_at) for p in provenance],
         )
 
     @staticmethod
@@ -444,10 +462,34 @@ class Store:
 
     def provenance_for(self, record_id: str) -> list[Provenance]:
         rows = self._conn.execute(
-            "SELECT session_id, turn_uuid, quote, extractor_run_id FROM provenance WHERE record_id = ? ORDER BY id",
+            "SELECT session_id, turn_uuid, quote, extractor_run_id, said_at FROM provenance "
+            "WHERE record_id = ? ORDER BY id",
             (record_id,),
         ).fetchall()
         return [Provenance(*r) for r in rows]
+
+    def record_time(self, record_id: str) -> tuple[str, bool]:
+        """(when the record was first said, True), or (when it was ingested, False) if unknown."""
+        said = self._conn.execute(
+            "SELECT MIN(said_at) FROM provenance WHERE record_id = ?", (record_id,)
+        ).fetchone()[0]
+        if said:
+            return said, True
+        node = self.get_node(record_id)
+        return (node.created_at if node else ""), False
+
+    def turns_without_time(self) -> list[tuple[str, str]]:
+        """(session_id, turn_uuid) of sources whose conversation time is unknown."""
+        return [(r[0], r[1]) for r in self._conn.execute(
+            "SELECT DISTINCT session_id, turn_uuid FROM provenance WHERE said_at IS NULL")]
+
+    def set_said_at(self, session_id: str, turn_uuid: str, said_at: str) -> int:
+        """Fill an unknown conversation time. Never overwrites one."""
+        with self.transaction():
+            return self._conn.execute(
+                "UPDATE provenance SET said_at = ? WHERE session_id = ? AND turn_uuid = ? AND said_at IS NULL",
+                (said_at, session_id, turn_uuid),
+            ).rowcount
 
     def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
         """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.

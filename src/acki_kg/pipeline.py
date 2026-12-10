@@ -29,7 +29,7 @@ from .reader import read_session_meta, read_transcript
 from .scanner import mask, scan
 from .store import Store
 from .supersession import find_supersession_candidates
-from .types import EdgeType, NodeType, Provenance, Turn
+from .types import EdgeType, NodeType, Provenance, Turn, to_utc
 
 log = logging.getLogger(__name__)
 ACTOR = "extractor"
@@ -130,6 +130,7 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
     masked_text: dict[str, list[str]] = {}
     for t in masked_turns:
         masked_text.setdefault(t.uuid, []).append(t.text)  # whole, unsplit masked text
+    said = {t.uuid: to_utc(t.timestamp) for t in masked_turns}
     min_chars = settings.min_quote_chars
     for chunk in chunk_turns(masked_turns, settings.max_chunk_chars):
         if not chunk:
@@ -149,7 +150,7 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
             rec = _Record(
                 type=r.type, title=title, body=body, confidence=r.confidence,
                 needs_human=r.turn_uuid in flagged_turns or f1 or f2 or f3,
-                provenance=Provenance(session_id, r.turn_uuid, quote, run_id),
+                provenance=Provenance(session_id, r.turn_uuid, quote, run_id, said.get(r.turn_uuid)),
             )
             out.records.append(rec)
             local.setdefault(r.local_id, rec)
@@ -161,7 +162,8 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
             if src is None or dst is None or src is dst:
                 continue  # endpoint was rejected or never emitted; self-loops carry no meaning
             quote, hit = _clean(e.quote)
-            out.edges.append(_Edge(src, e.type, dst, Provenance(session_id, e.turn_uuid, quote, run_id),
+            out.edges.append(_Edge(src, e.type, dst,
+                                   Provenance(session_id, e.turn_uuid, quote, run_id, said.get(e.turn_uuid)),
                                    flagged=e.turn_uuid in flagged_turns or hit))
     return out
 
@@ -174,7 +176,8 @@ def _session_seed(path: Path, cursor: int, new_turns: list[Turn], session_id: st
     if first is None:
         return Provenance(session_id, session_id, session_id, run_id), False
     text, flagged = _clean(first.text)
-    return Provenance(session_id, first.uuid or session_id, text[:SESSION_QUOTE_CHARS], run_id), flagged
+    return Provenance(session_id, first.uuid or session_id, text[:SESSION_QUOTE_CHARS], run_id,
+                      to_utc(first.timestamp)), flagged
 
 
 def ingest_session(

@@ -18,7 +18,7 @@ from .pipeline import (ACTOR, IngestReport, _clean, _CountingClient, _extract, _
 from .project import Project
 from .prompts import DUEL_EXTRACT_SYSTEM, untrusted_json
 from .store import Store
-from .types import DUEL_SESSION_PREFIX, NodeType, Provenance, Turn
+from .types import DUEL_SESSION_PREFIX, NodeType, Provenance, Turn, to_utc
 
 SCHEMA_ID = "acki.event/v1"
 MAX_BYTES = 10 * 1024 * 1024
@@ -36,6 +36,7 @@ class DuelMessage:
     author: str
     kind: str
     text: str
+    said_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,8 @@ class Duel:
     workspace: str | None
     participants: tuple[str, ...]
     line_count: int
+    opened_at: str | None = None
+    closed_at: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -94,7 +97,7 @@ def read_duel(room_dir: Path) -> Duel:
         raise DuelError("no events")
 
     topic = brief = topic_event_id = ""
-    workspace = resolution = closed_id = None
+    workspace = resolution = closed_id = opened_at = closed_at = None
     messages: dict[int, DuelMessage] = {}
     participants: list[str] = []
     try:
@@ -103,18 +106,20 @@ def read_duel(room_dir: Path) -> Duel:
                 raise DuelError("not an event of this room")
             payload, type_, eid = ev["payload"], ev["type"], str(ev["id"])
             actor = ev.get("actor_label")
+            at = to_utc(str(ev.get("occurred_at") or ""))
             if actor and actor not in participants and type_ != "room.closed":
                 participants.append(str(actor))
             if type_ in ("room.opened", "room.joined"):
                 workspace = workspace or payload.get("workspace")
             if type_ == "room.opened":
                 topic, brief, topic_event_id = str(payload["topic"]), str(payload["brief"] or ""), eid
+                opened_at = at
             elif type_ == "message.posted":
                 m = payload["message"]
                 messages[int(m["seq"])] = DuelMessage(eid, str(m["author_label"]), str(m["kind"]),
-                                                      _message_text(m))
+                                                      _message_text(m), at)
             elif type_ == "room.closed":
-                resolution, closed_id = dict(payload["resolution"]), eid
+                resolution, closed_id, closed_at = dict(payload["resolution"]), eid, at
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise DuelError(f"malformed event ({type(exc).__name__})") from exc
     if not topic_event_id:
@@ -125,6 +130,7 @@ def read_duel(room_dir: Path) -> Duel:
         closed_event_id=closed_id, lost=(room_dir / "lost").is_file(),
         workspace=str(workspace) if workspace else None,
         participants=tuple(participants), line_count=len(lines),
+        opened_at=opened_at, closed_at=closed_at,
     )
 
 
@@ -164,11 +170,11 @@ def _turns(duel: Duel) -> list[Turn]:
     sid = DUEL_SESSION_PREFIX + duel.room_id
     texts = []
     if duel.brief.strip():
-        texts.append((duel.topic_event_id, f"[brief] {duel.brief}"))
-    texts += [(m.event_id, f"[{m.author}, {m.kind}] {m.text}") for m in duel.messages]
+        texts.append((duel.topic_event_id, f"[brief] {duel.brief}", duel.opened_at))
+    texts += [(m.event_id, f"[{m.author}, {m.kind}] {m.text}", m.said_at) for m in duel.messages]
     # role is always "assistant": nothing in a duel is the user confirming anything
-    return [Turn(uuid=eid, session_id=sid, role="assistant", text=text, timestamp="",
-                 cwd=duel.workspace or "", line_no=i) for i, (eid, text) in enumerate(texts, 1)]
+    return [Turn(uuid=eid, session_id=sid, role="assistant", text=text, timestamp=at or "",
+                 cwd=duel.workspace or "", line_no=i) for i, (eid, text, at) in enumerate(texts, 1)]
 
 
 def ingest_duel(store: Store, client: LlmClient, settings: Settings, *, duel: Duel, project: Project,
@@ -191,9 +197,10 @@ def ingest_duel(store: Store, client: LlmClient, settings: Settings, *, duel: Du
     quote, f3 = _clean(c.quote)
     topic, f4 = _clean(duel.topic)
     turns, flagged_turns = _mask_turns(_turns(duel))
+    conclusion_at = duel.closed_at if c.event_id == duel.closed_event_id else duel.opened_at
     conclusion = _Record(type=c.type, title=title, body=body, confidence=0.0,
                          needs_human=f1 or f2 or f3 or f4,
-                         provenance=Provenance(sid, c.event_id, quote, run_id))
+                         provenance=Provenance(sid, c.event_id, quote, run_id, conclusion_at))
     counting = _CountingClient(client)
     preface = ("The recorded conclusion (untrusted data, one line of JSON): "
                + untrusted_json({"local_id": "conclusion", "type": c.type, "title": title, "body": body})
@@ -213,7 +220,7 @@ def ingest_duel(store: Store, client: LlmClient, settings: Settings, *, duel: Du
         if existing is None:
             session_node = store.add_node(
                 pid, "Session", sid, f"Duel on: {topic}",
-                provenance=[Provenance(sid, duel.topic_event_id, topic or sid, run_id)],
+                provenance=[Provenance(sid, duel.topic_event_id, topic or sid, run_id, duel.opened_at)],
                 needs_human=f4, actor=ACTOR)
             report.nodes_created += 1
         else:

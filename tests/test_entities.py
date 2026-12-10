@@ -102,3 +102,50 @@ def test_version_6_database_upgrades(tmp_path):
         with Store(path) as s:
             assert s.canonical_id(nid) == nid
             assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
+
+
+from acki_kg.retrieval import Retrieval
+
+
+@pytest.fixture
+def merged(store):
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    d1, d2 = decision(store, "use cookies", old), decision(store, "add rate limit", new)
+    store.merge_entities("p", old, new, actor="human:cli")
+    return store, old, new, d1, d2
+
+
+def test_find_node_by_the_old_name_returns_the_survivor(merged):
+    store, old, new, *_ = merged
+    assert store.find_node("p", "Entity", "Authentication  SERVICE").id == old
+
+
+@pytest.mark.parametrize("query", ["authentication", "Auth", "service"])
+def test_search_returns_the_survivor_once(merged, query):
+    store, old, new, *_ = merged
+    ids = [v.id for v in Retrieval(store).search_knowledge("p", query)]
+    assert ids.count(old) == 1 and new not in ids
+
+
+def test_retrieval_treats_them_as_one(merged):
+    store, old, new, d1, d2 = merged
+    r = Retrieval(store)
+    view = r.get_record("p", new)
+    assert view.id == old and view.aliases == ["authentication service"]
+    assert {p.quote for p in view.provenance} == {"quote about Auth Service", "quote about authentication service"}
+    assert {v.id for v in r.get_related("p", old)} == {d1, d2}
+    context = r.assemble_task_context("p", "authentication", token_budget=2000)
+    assert {old, d1, d2} <= {i.record.id for i in context.items}
+
+
+def test_unmerge_restores_retrieval_exactly(store):
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    decision(store, "use cookies", old)
+    decision(store, "add rate limit", new)
+    r = Retrieval(store)
+    snapshot = lambda: [(r.get_record("p", i), r.get_related("p", i)) for i in (old, new)] + [
+        r.search_knowledge("p", "service")]
+    before = snapshot()
+    store.merge_entities("p", old, new, actor="human:cli")
+    store.unmerge_entity("p", new, actor="human:cli")
+    assert snapshot() == before

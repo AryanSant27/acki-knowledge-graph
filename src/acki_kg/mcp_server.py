@@ -30,7 +30,9 @@ NOTICE = (
 
 
 def _record(v: RecordView) -> dict[str, Any]:
+    also = {"aliases": list(v.aliases)} if v.aliases else {}
     return {
+        **also,
         "id": v.id, "type": v.type, "title": v.title, "body": v.body, "status": v.status,
         "confidence": v.confidence,
         "provenance": [{"session_id": p.session_id, "turn_uuid": p.turn_uuid, "quote": p.quote,

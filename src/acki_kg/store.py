@@ -604,7 +604,9 @@ class Store:
         ).fetchall()
         for r in rows:
             if normalize_for_match(r[3]) == key:
-                return _node_row(r)
+                node = _node_row(r)
+                # a merged entity's name is an alias: the survivor is the record
+                return self.get_node(self.canonical_id(node.id)) if type == "Entity" else node
         return None
 
     def find_edge(self, project_id: str, src_id: str, type: EdgeType, dst_id: str) -> EdgeRow | None:
@@ -671,17 +673,23 @@ class Store:
         match = fts_query(query)
         if match is None or limit <= 0:
             return []
+        # a hit on a merged entity counts for its survivor, which is what the filters apply to
         sql = (
-            f"SELECT {_NODE_COLS} FROM nodes_fts JOIN nodes n ON n.seq = nodes_fts.rowid "
+            f"SELECT {_NODE_COLS} FROM nodes_fts JOIN nodes m ON m.seq = nodes_fts.rowid "
+            "JOIN canonical_nodes c ON c.id = m.id JOIN nodes n ON n.id = c.root "
             "WHERE nodes_fts MATCH ? AND n.project_id = ?"
         )
         params: list[Any] = [match, project_id]
         if not include_history:
             sql += " AND n.status NOT IN (?, ?)"
             params += list(HIDDEN_STATUSES)
-        sql += " ORDER BY bm25(nodes_fts), n.seq LIMIT ?"
-        params.append(int(limit))
-        return [_node_row(r) for r in self._conn.execute(sql, params).fetchall()]
+        sql += " ORDER BY bm25(nodes_fts), n.seq"
+        found: dict[str, NodeRow] = {}
+        for r in self._conn.execute(sql, params):
+            found.setdefault(r[0], _node_row(r))  # best-ranked hit of each record
+            if len(found) >= limit:
+                break
+        return list(found.values())
 
     def traverse(
         self,

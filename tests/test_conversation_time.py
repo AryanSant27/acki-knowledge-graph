@@ -49,3 +49,29 @@ def test_version_5_database_upgrades_and_keeps_rows(tmp_path):
         with Store(path) as s:
             assert s.provenance_for(nid)[0].said_at is None
             assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+
+
+from acki_kg.config import Settings
+from acki_kg.duel import ingest_duel, read_duel
+from acki_kg.pipeline import ingest_session
+from acki_kg.project import Project
+from duel_helpers import write_duel
+from test_pipeline import GOOD, FakeLlm, base_lines, write_transcript
+
+
+def all_times(store):
+    return [r[0] for r in store._conn.execute("SELECT said_at FROM provenance")]
+
+
+def test_session_ingest_records_turn_time(tmp_path, store):
+    path = write_transcript(tmp_path / "sess-0001.jsonl", base_lines())
+    ingest_session(store, FakeLlm([GOOD]), Settings(db_path=tmp_path / "kg.db"),
+                   transcript_path=path, project=Project("p", tmp_path, "t"))
+    assert all_times(store) and set(all_times(store)) == {"2026-11-10T10:00:00.000000+00:00"}
+
+
+def test_duel_ingest_records_event_time(tmp_path, store):
+    duel = read_duel(write_duel(tmp_path / "d"))
+    ingest_duel(store, FakeLlm(), Settings(db_path=tmp_path / "kg.db"),
+                duel=duel, project=Project("p", tmp_path, "t"))
+    assert all_times(store) and set(all_times(store)) == {"2026-12-01T10:00:00.000000+00:00"}

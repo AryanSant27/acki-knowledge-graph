@@ -581,8 +581,13 @@ class Store:
                 raise ValueError("a rejected entity cannot be merged")
             survivor, merged = [r[0] for r in self._conn.execute(
                 "SELECT id FROM nodes WHERE id IN (?, ?) ORDER BY seq", (a, b))]
+            gone = self.get_node(merged)
+            unreviewed_flag = (gone is not None and gone.needs_human
+                               and bool(self.review_queue(project_id, only_id=merged)))
             self._conn.execute("UPDATE nodes SET merged_into = ?, updated_at = ? WHERE id = ?",
                                (survivor, _now(), merged))
+            if unreviewed_flag:  # the merged record leaves the queue, so the survivor carries the flag
+                self.mark_needs_human(survivor, reason="merged with a flagged entity", actor=actor)
             self._log("merge", merged, actor, {"into": survivor})
             self._log("merge", survivor, actor, {"absorbed": merged})
         return survivor, merged
@@ -679,12 +684,17 @@ class Store:
         return None
 
     def find_edge(self, project_id: str, src_id: str, type: EdgeType, dst_id: str) -> EdgeRow | None:
-        r = self._conn.execute(
-            f"SELECT {_EDGE_COLS} FROM edges WHERE project_id = ? AND src_id = ? AND type = ? AND dst_id = ? "
-            "ORDER BY created_at, id LIMIT 1",
-            (project_id, src_id, type, dst_id),
-        ).fetchone()
-        return _edge_row(r) if r else None
+        """The relationship as stored, or else one that means the same after merges, so that a
+        re-extraction adds evidence to it and does not bring back a decided relationship as new."""
+        for table in ("edges", "graph_edges"):  # fixed identifiers
+            r = self._conn.execute(
+                f"SELECT {_EDGE_COLS} FROM {table} WHERE project_id = ? AND src_id = ? AND type = ? AND dst_id = ? "
+                "ORDER BY created_at, id LIMIT 1",
+                (project_id, src_id, type, dst_id),
+            ).fetchone()
+            if r:
+                return _edge_row(r)
+        return None
 
     def add_provenance(self, record_id: str, provenance: list[Provenance], *, actor: str = "system") -> int:
         """Append evidence to an existing node or edge. Exact duplicate rows are skipped.

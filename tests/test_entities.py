@@ -313,3 +313,26 @@ def test_viewer_shows_a_match_and_confirms_it(tmp_path):
     assert got["merged"] == [{"id": new, "title": "authentication service"}]
     assert [n["id"] for n in client.get("/api/graph?project=p&filter=all").json()["nodes"]] == [old]
     assert client.post(f"/api/record/{new}/unmerge", json={"project": "p"}, headers=headers).status_code == 200
+
+
+# ---- found in the final review ----------------------------------------------
+
+def test_reingesting_a_relationship_after_a_merge_does_not_duplicate_it(store):
+    from acki_kg.pipeline import _upsert_edge
+
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    d = decision(store, "add rate limit", new)
+    [edge] = [e for e in store.get_edges(d) if e.type == "AFFECTS"]
+    store.set_status(edge.id, "rejected", actor="human:cli", reason="t")
+    store.merge_entities("p", old, new, actor="human:cli")
+    assert _upsert_edge(store, "p", d, "AFFECTS", old, P("said again", "s2")[0]) == 0
+    assert [e.id for e in store.get_edges(d)] == [edge.id] and store.pending_edges("p") == []
+
+
+def test_merging_an_unreviewed_flagged_entity_keeps_it_in_front_of_a_human(store):
+    old = entity(store, "Auth Service")
+    store.set_status(old, "supported", actor="human:cli", reason="t")
+    flagged = entity(store, "authentication service", needs_human=True)
+    store.merge_entities("p", old, flagged, actor="human:cli")
+    assert [n.id for n in store.review_queue("p")] == [old]
+    assert store.get_node(old).needs_human

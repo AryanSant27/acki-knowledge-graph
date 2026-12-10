@@ -286,3 +286,30 @@ def test_cli_entities_and_status(env, capsys):
     assert "also known as: authentication service" in capsys.readouterr().out
     assert cli.main(["entities", "unmerge", new]) == 0
     assert cli.main(["entities", "merge", old, old]) == 1
+
+
+from starlette.testclient import TestClient
+
+from acki_kg.viewer.security import IdleMonitor, csrf_token
+from acki_kg.viewer.server import create_app
+
+
+def test_viewer_shows_a_match_and_confirms_it(tmp_path):
+    db = tmp_path / "web.db"
+    with Store(db) as s:
+        old, new = entity(s, "Auth Service"), entity(s, "authentication service")
+        mid = propose(s, new, old)
+    token = "t" * 43
+    client = TestClient(create_app(db, token=token, port=8765, monitor=IdleMonitor(0), initial_project_id="p"),
+                        base_url="http://127.0.0.1:8765")
+    client.cookies.set("acki_token_8765", token)
+    headers = {"X-Acki-CSRF": csrf_token(token), "Origin": "http://127.0.0.1:8765"}
+    got = client.get(f"/api/record/{old}?project=p").json()
+    assert got["matches"] == [{"match_id": mid, "other_id": new, "other_title": "authentication service",
+                               "quote": "the authentication service"}]
+    assert client.post(f"/api/match/{mid}/confirm", json={"project": "p"}, headers=headers).status_code == 200
+    got = client.get(f"/api/record/{old}?project=p").json()
+    assert got["aliases"] == ["authentication service"] and got["matches"] == []
+    assert got["merged"] == [{"id": new, "title": "authentication service"}]
+    assert [n["id"] for n in client.get("/api/graph?project=p&filter=all").json()["nodes"]] == [old]
+    assert client.post(f"/api/record/{new}/unmerge", json={"project": "p"}, headers=headers).status_code == 200

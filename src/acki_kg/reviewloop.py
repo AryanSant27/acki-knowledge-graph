@@ -14,6 +14,7 @@ from . import review_actions
 from .config import get_settings
 from .reader import read_transcript
 from .store import EdgeRow, NodeRow, Store
+from .types import DUEL_SESSION_PREFIX, is_duel_session
 
 ACTOR = "human:cli"
 GONE = "original transcript no longer available; deciding on masked text only"
@@ -72,6 +73,10 @@ def _render(store: Store, node: NodeRow, index: int, total: int) -> str:
 def _show_original(store: Store, node: NodeRow, show: Callable[[str], None], projects_dir: Path | None) -> None:
     found_any = False
     for p in store.provenance_for(node.id):
+        if is_duel_session(p.session_id):
+            room = p.session_id.removeprefix(DUEL_SESSION_PREFIX)
+            show(f"[{p.session_id}] original is in {get_settings().duel_sessions_dir / room / 'transcript.md'}")
+            continue
         path = find_transcript(store, p.session_id, projects_dir)
         text = None
         if path is not None:

@@ -9,6 +9,13 @@ NODE_TYPES: tuple[str, ...] = get_args(NodeType)
 EDGE_TYPES: tuple[str, ...] = get_args(EdgeType)
 STATUSES: tuple[str, ...] = get_args(Status)
 
+# Provenance session id of a record taken from a /duel: "duel:<room_id>".
+DUEL_SESSION_PREFIX = "duel:"
+
+
+def is_duel_session(session_id: str) -> bool:
+    return session_id.startswith(DUEL_SESSION_PREFIX)
+
 
 @dataclass(frozen=True)
 class Turn:

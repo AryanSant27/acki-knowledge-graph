@@ -19,6 +19,7 @@ from .config import Settings
 from .llm import LlmClient
 from .review import review_candidate
 from .store import Store
+from .types import is_duel_session
 
 W_AGREES = 0.35
 W_SUPPORTS = 0.30
@@ -94,6 +95,8 @@ def apply_auto_approval(store: Store, settings: Settings, node_id: str, score: f
     node = store.get_node(node_id)
     if node is None or node.needs_human or node.status != "unverified":
         return False
+    if any(is_duel_session(p.session_id) for p in store.provenance_for(node_id)):
+        return False  # two agents agreeing is not a review
     if not score >= effective_threshold(store, settings):
         return False
     with store.transaction():

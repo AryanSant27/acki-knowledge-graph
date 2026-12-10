@@ -24,8 +24,10 @@ from typing import TYPE_CHECKING
 from .config import Settings, get_settings
 from .project import Project, resolve_project
 from .store import Store
+from .types import DUEL_SESSION_PREFIX
 
 if TYPE_CHECKING:  # pragma: no cover
+    from .duel import Duel
     from .llm import LlmClient
 
 log = logging.getLogger("acki_kg.cli")
@@ -181,10 +183,12 @@ def _cmd_ingest(settings: Settings, session_id: str | None, backfill_all: bool) 
                 print(f"backfill: queued {n} session(s) never ingested")
             ids = [q.session_id for q in store.pending_sessions()]
 
-        if not ids:
+        waiting, bad = ([], []) if session_id else _waiting_duels(store, settings)
+        if not ids and not waiting and not bad:
             print("queue is empty; nothing to ingest")
             return 0
-        return _run_jobs(store, settings, ids)
+        code = _run_jobs(store, settings, ids) if ids else 0
+        return max(code, _run_duels(store, settings, waiting, bad))
 
 
 def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
@@ -252,6 +256,80 @@ def _run_jobs(store: Store, settings: Settings, ids: list[str]) -> int:
     return 1 if failed else 0
 
 
+# ---- duels ---------------------------------------------------------------------
+
+def _waiting_duels(store: Store, settings: Settings) -> tuple[list[Duel], list[str]]:
+    """(finished duels not yet ingested, names of unreadable ones)."""
+    from .duel import DuelError, list_duel_dirs, read_duel
+
+    waiting: list[Duel] = []
+    bad: list[str] = []
+    for d in list_duel_dirs(settings.duel_sessions_dir):
+        if store.get_cursor(DUEL_SESSION_PREFIX + d.name):
+            continue
+        try:
+            duel = read_duel(d)
+        except DuelError as exc:
+            log.warning("duel %s: %s", d.name, exc)
+            bad.append(d.name)
+            continue
+        if duel.finished:
+            waiting.append(duel)
+    return waiting, bad
+
+
+def _ingest_one_duel(store: Store, settings: Settings, duel: Duel, project: Project, *,
+                     explicit: bool) -> bool:
+    from . import confidence
+    from .duel import ingest_duel
+
+    try:
+        client = make_client(settings)
+        rep = ingest_duel(store, client, settings, duel=duel, project=project, allow_unfinished=explicit)
+        store.upsert_project(project.project_id, project.name, str(project.root))
+        if settings.review_enabled:
+            confidence.run_review_pass(store, client, settings, project.project_id)
+    except Exception as exc:  # noqa: BLE001 - one duel's failure never stops the run
+        log.warning("ingest of duel %s failed: %s: %s", duel.room_id, type(exc).__name__, exc)
+        print(f"duel {duel.room_id}: FAILED ({type(exc).__name__}: {str(exc)[:200]}); will retry next time")
+        return False
+    note = " (unchanged)" if rep.skipped_unchanged else ""
+    print(f"duel {duel.room_id}: ok{note} - nodes +{rep.nodes_created}, edges +{rep.edges_created}, "
+          f"llm calls {rep.llm_calls}")
+    return True
+
+
+def _run_duels(store: Store, settings: Settings, waiting: list[Duel], bad: list[str]) -> int:
+    failed = len(bad)
+    for name in bad:
+        print(f"duel {name}: FAILED (unreadable record)")
+    for duel in waiting:
+        if not duel.workspace:
+            print(f"duel {duel.room_id}: skipped, project unknown. From the project folder run: "
+                  f"acki ingest --duel {duel.room_id}")
+            continue
+        if not _ingest_one_duel(store, settings, duel, resolve_project(duel.workspace), explicit=False):
+            failed += 1
+    return 1 if failed else 0
+
+
+def _cmd_ingest_duel(settings: Settings, room_id: str) -> int:
+    from .duel import DuelError, list_duel_dirs, read_duel
+
+    room = next((d for d in list_duel_dirs(settings.duel_sessions_dir) if d.name == room_id), None)
+    if room is None:
+        print(f"duel {room_id}: not found under {settings.duel_sessions_dir}")
+        return 1
+    try:
+        duel = read_duel(room)
+    except DuelError as exc:
+        print(f"duel {room_id}: FAILED ({exc})")
+        return 1
+    project = resolve_project(duel.workspace or Path.cwd())
+    with _open_store(settings) as store:
+        return 0 if _ingest_one_duel(store, settings, duel, project, explicit=True) else 1
+
+
 # ---- status --------------------------------------------------------------------
 
 def _cmd_status(settings: Settings) -> int:
@@ -261,6 +339,7 @@ def _cmd_status(settings: Settings) -> int:
         store.upsert_project(pid, project.name, str(project.root))
         print(f"project: {project.name} ({pid})")
         print(f"queue: {len(store.pending_sessions())} pending session(s)")
+        print(f"duels waiting: {len(_waiting_duels(store, settings)[0])}")
         at = store.get_override(LAST_INGEST_AT)
         if at is None:
             print("last ingest: never")
@@ -347,6 +426,7 @@ def _parser() -> argparse.ArgumentParser:
     ing = sub.add_parser("ingest", help="ingest queued sessions (or one session, or backfill with --all)")
     ing.add_argument("session_id", nargs="?", help="ingest only this session")
     ing.add_argument("--all", action="store_true", help="also backfill sessions never ingested")
+    ing.add_argument("--duel", metavar="ROOM_ID", help="ingest one recorded /duel session")
     sub.add_parser("status", help="queue length, last run, record counts, review backlog")
     sub.add_parser("review", help="terminal review queue for the current project")
     ev = sub.add_parser("eval", help="sample, label and report extraction quality")
@@ -389,9 +469,11 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_view(settings, port=args.port, open_browser=not args.no_open, idle_timeout_min=args.idle_timeout)
     if args.command == "ingest":
-        if args.session_id and args.all:
-            print("use either a session id or --all, not both")
+        if sum(bool(x) for x in (args.session_id, args.all, args.duel)) > 1:
+            print("use only one of: a session id, --all, --duel")
             return 2
+        if args.duel:
+            return _cmd_ingest_duel(settings, args.duel)
         return _cmd_ingest(settings, args.session_id, args.all)
     if args.command == "setup":
         from .setup_cmd import run_setup

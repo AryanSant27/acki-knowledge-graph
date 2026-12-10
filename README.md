@@ -25,6 +25,14 @@ Claude Code gives plugin `SessionEnd` hooks a 1.5 s budget, and a plugin cannot 
 - Nothing runs unprompted. Only an explicit `acki ingest` drains the queue (`acki ingest <session_id>` for one session, `acki ingest --all` to also backfill never-seen transcripts). Extraction uses `claude -p`; those runs set `ACKI_INTERNAL=1` so the hook ignores them.
 - `acki status` shows the queue, last run, record counts and review backlog.
 
+## Duels
+
+`acki ingest` also reads finished `/duel` sessions recorded by `acki-collab-mcp` under
+`~/.collab/sessions`. A debate both agents agreed on becomes a Decision; any other ending becomes an
+"Open question" task. All of it waits for your review and is never auto-approved. A duel recorded
+without a project folder is skipped until you run `acki ingest --duel <room_id>` from the project it
+belongs to.
+
 ## Review
 
 `acki review` walks the human review queue for the current project: records that are still `unverified`, plus records flagged by the secret scanner (`needs_human`), that you have not decided since they last needed attention. Session bookkeeping records are left out unless flagged. Each record is shown with masked text only. Actions:
@@ -87,6 +95,7 @@ Human labels (`correct`, `wrong`, `noise`) are the source of truth for extractio
 | `ACKI_EXTRACTOR_MODEL` | model passed to `claude -p` | `haiku` |
 | `ACKI_REVIEW_MAX_PER_PASS` | max records auto-reviewed per pass | `50` |
 | `ACKI_CLAUDE_PROJECTS_DIR` | where Claude Code keeps transcripts | `~/.claude/projects` |
+| `ACKI_DUEL_SESSIONS_DIR` | where the collab gateway records duels | `~/.collab/sessions` |
 
 ## Privacy
 

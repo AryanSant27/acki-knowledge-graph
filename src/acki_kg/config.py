@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     review_max_per_pass: int = 50
     # Where Claude Code keeps transcripts (<dir>/<project>/<session_id>.jsonl); env ACKI_CLAUDE_PROJECTS_DIR.
     claude_projects_dir: Path = Path.home() / ".claude" / "projects"
+    # Where the collab gateway records duels (<dir>/<room_id>/events.ndjson); env ACKI_DUEL_SESSIONS_DIR.
+    duel_sessions_dir: Path = Path.home() / ".collab" / "sessions"
 
 
 def get_settings() -> Settings:

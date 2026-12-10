@@ -1,5 +1,6 @@
 import pytest
 
+from acki_kg.confidence import apply_auto_approval
 from acki_kg.config import Settings
 from acki_kg.duel import DuelError, ingest_duel, read_duel
 from acki_kg.extractor import ExtractionError
@@ -89,3 +90,13 @@ def test_unfinished_duel_needs_explicit_permission(tmp_path, store, settings, pr
         ingest_duel(store, FakeLlm(), settings, duel=duel, project=project)
     ingest_duel(store, FakeLlm(), settings, duel=duel, project=project, allow_unfinished=True)
     assert nodes(store, "Decision") == [] and nodes(store, "Task")
+
+
+def test_duel_records_are_never_auto_approved(tmp_path, store, settings, project):
+    run(tmp_path, store, settings, project, FakeLlm([GOOD]))
+    eager = Settings(db_path=settings.db_path, review_enabled=True, auto_approve_threshold=0.0)
+    queue = store.review_queue("p_test")
+    assert queue
+    for node in queue:
+        assert not apply_auto_approval(store, eager, node.id, 1.0)
+    assert {n[4] for n in nodes(store)} == {"unverified"}

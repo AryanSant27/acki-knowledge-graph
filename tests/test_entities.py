@@ -1,0 +1,104 @@
+import sqlite3
+
+import pytest
+
+from acki_kg.store import Store
+from acki_kg.types import Provenance
+
+
+@pytest.fixture
+def store(tmp_path):
+    with Store(tmp_path / "kg.db") as s:
+        yield s
+
+
+def P(quote="we use the auth service here", session="s1"):
+    return [Provenance(session, "t1", quote)]
+
+
+def entity(store, title, pid="p", **kw):
+    return store.add_node(pid, "Entity", title, f"{title} body", provenance=P(f"quote about {title}"), **kw)
+
+
+def decision(store, title, about):
+    d = store.add_node("p", "Decision", title, "b", provenance=P(title))
+    store.add_edge("p", d, "AFFECTS", about, provenance=P(title))
+    return d
+
+
+def sources(store, node_id):
+    return {e.src_id for e in store.get_edges(node_id, direction="in")}
+
+
+def test_merge_makes_edges_point_at_the_older_entity_and_unmerge_restores(store):
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    d1, d2 = decision(store, "use cookies", old), decision(store, "add rate limit", new)
+    before = (sources(store, old), sources(store, new))
+
+    assert store.merge_entities("p", new, old, actor="human:cli") == (old, new)
+    assert store.canonical_id(new) == old and store.group_ids(old) == [old, new]
+    assert store.aliases(old) == ["authentication service"]
+    assert sources(store, old) == {d1, d2}
+    assert {e.dst_id for e in store.get_edges(d2, direction="out")} == {old}
+    assert new not in {n.id for n in store.list_nodes("p")}
+    assert new not in {n.id for n in store.review_queue("p")}
+    assert d1 in {n.id for n in store.decisions_sharing_entity("p", d2)}
+
+    assert store.unmerge_entity("p", new, actor="human:cli") == old
+    assert (sources(store, old), sources(store, new)) == before and store.aliases(old) == []
+
+
+def test_chain_resolves_to_the_end_and_unmerging_the_middle_keeps_its_own_members(store):
+    c, b, a = entity(store, "C"), entity(store, "B"), entity(store, "A")  # c is oldest
+    store.merge_entities("p", a, b, actor="human:cli")
+    store.merge_entities("p", b, c, actor="human:cli")
+    assert store.canonical_id(a) == c
+    store.unmerge_entity("p", b, actor="human:cli")
+    assert store.canonical_id(a) == b and store.canonical_id(b) == b and store.group_ids(c) == [c]
+
+
+def test_relationship_between_two_merged_entities_is_hidden_not_deleted(store):
+    a, b = entity(store, "A"), entity(store, "B")
+    edge = store.add_edge("p", a, "REFERENCES", b, provenance=P())
+    store.merge_entities("p", a, b, actor="human:cli")
+    assert store.get_edges(a) == [] and store.pending_edges("p") == []
+    store.unmerge_entity("p", b, actor="human:cli")
+    assert [e.id for e in store.get_edges(a)] == [edge]
+
+
+@pytest.mark.parametrize("actor", ["system", "auto:reviewer", "cli"])
+def test_only_a_human_may_merge_or_unmerge(store, actor):
+    a, b = entity(store, "A"), entity(store, "B")
+    with pytest.raises(PermissionError):
+        store.merge_entities("p", a, b, actor=actor)
+    store.merge_entities("p", a, b, actor="human:cli")
+    with pytest.raises(PermissionError):
+        store.unmerge_entity("p", b, actor=actor)
+
+
+def test_merge_refusals(store):
+    a, b, other = entity(store, "A"), entity(store, "B"), entity(store, "A", pid="q")
+    d = decision(store, "x", a)
+    for pair in [(a, a), (a, d), (a, other), (a, "n_missing")]:
+        with pytest.raises(ValueError):
+            store.merge_entities("p", *pair, actor="human:cli")
+    store.merge_entities("p", a, b, actor="human:cli")
+    with pytest.raises(ValueError, match="already"):
+        store.merge_entities("p", b, a, actor="human:cli")
+    store.set_status(b, "rejected", actor="human:cli", reason="t")
+    with pytest.raises(ValueError):
+        store.unmerge_entity("p", a, actor="human:cli")  # a is the survivor, not merged
+
+
+def test_version_6_database_upgrades(tmp_path):
+    path = tmp_path / "old.db"
+    with Store(path) as s:
+        nid = entity(s, "Auth Service")
+    raw = sqlite3.connect(path)
+    raw.executescript("DROP VIEW graph_edges; DROP VIEW canonical_nodes; DROP TABLE entity_matches;"
+                      "ALTER TABLE nodes DROP COLUMN merged_into; UPDATE schema_version SET version = 6;")
+    raw.close()
+    for _ in range(2):
+        with Store(path) as s:
+            assert s.canonical_id(nid) == nid
+            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]

@@ -90,12 +90,12 @@ def test_v4_database_upgraded_to_v5_with_projects(tmp_path):
         s._conn.execute("DELETE FROM schema_version")
         s._conn.execute("INSERT INTO schema_version VALUES (4)")
     with Store(path) as s:
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
         s.upsert_project("p_x", "x", None)
         assert [r.name for r in s.list_projects()] == ["x"]
         assert s._conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 1
     with Store(path) as s:  # reopening is a no-op
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
 
 
 def test_v4_upgrade_concurrent_first_open(tmp_path):

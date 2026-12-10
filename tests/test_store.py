@@ -365,7 +365,7 @@ def test_v1_database_upgraded_with_new_guards(tmp_path):
     with Store(path) as s:
         names = {r[0] for r in s._conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert {"events_no_replace", "status_history_no_replace", "provenance_no_delete"} <= names
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
 
 
 def test_find_node_by_normalized_title_is_project_scoped(store):
@@ -453,7 +453,7 @@ def test_v3_database_upgraded_with_label_source(tmp_path):
         assert s._conn.execute("SELECT source FROM labels").fetchall() == [("sample",)]
         s.record_label(a, "wrong", source="audit")
         assert s._conn.execute("SELECT label, source FROM labels").fetchall() == [("wrong", "audit")]
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
     with Store(path):  # idempotent re-open
         pass
 
@@ -532,7 +532,7 @@ def test_v4_migration_concurrent_first_openers(tmp_path):
         assert errors == []
         assert _label_cols(path).count("source") == 1
         with Store(path) as s:
-            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
 
 
 def test_set_confidence(store):
@@ -566,7 +566,7 @@ def test_v2_database_upgraded_with_review_log(tmp_path):
         a = _node(s)
         s.record_review(a, "f")
         assert s.get_review_fingerprint(a) == "f"
-        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+        assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
 
 
 def test_decisions_sharing_entity_is_project_scoped_and_filtered(store):

@@ -30,7 +30,7 @@ from acki_kg.quotes import normalize_for_match
 from acki_kg.scanner import scan
 from acki_kg.types import EDGE_TYPES, NODE_TYPES, STATUSES, EdgeType, NodeType, Provenance, Status
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 HIDDEN_STATUSES: tuple[str, ...] = ("rejected", "superseded")
 PRIVILEGED_ACTOR_PREFIXES: tuple[str, ...] = ("human:", "check:")
 LABELS: tuple[str, ...] = ("correct", "wrong", "noise")
@@ -232,6 +232,21 @@ class Store:
                 raise
             else:
                 self._conn.execute("COMMIT")
+        has_nodes = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'"
+        ).fetchone()
+        if has_nodes and not self._nodes_has_merged_into():
+            # v7: nodes.merged_into, which the views in schema.sql need.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._nodes_has_merged_into():
+                    self._conn.execute("ALTER TABLE nodes ADD COLUMN merged_into TEXT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
         # schema.sql is idempotent (IF NOT EXISTS everywhere), so re-running it on an
         # older database adds the objects introduced since that version.
         sql = resources.files("acki_kg").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -247,6 +262,9 @@ class Store:
 
     def _provenance_has_said_at(self) -> bool:
         return "said_at" in {r[1] for r in self._conn.execute("PRAGMA table_info(provenance)")}
+
+    def _nodes_has_merged_into(self) -> bool:
+        return "merged_into" in {r[1] for r in self._conn.execute("PRAGMA table_info(nodes)")}
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -456,7 +474,7 @@ class Store:
         else:
             raise ValueError(f"bad direction {direction!r}")
         rows = self._conn.execute(
-            f"SELECT {_EDGE_COLS} FROM edges WHERE {where} ORDER BY created_at, id", params
+            f"SELECT {_EDGE_COLS} FROM graph_edges WHERE {where} ORDER BY created_at, id", params
         ).fetchall()
         return [_edge_row(r) for r in rows]
 
@@ -490,6 +508,88 @@ class Store:
                 "UPDATE provenance SET said_at = ? WHERE session_id = ? AND turn_uuid = ? AND said_at IS NULL",
                 (said_at, session_id, turn_uuid),
             ).rowcount
+
+    # ---- entity merges ---------------------------------------------------
+
+    def _merged_into(self, node_id: str) -> str | None:
+        row = self._conn.execute("SELECT merged_into FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        return row[0] if row else None
+
+    def canonical_id(self, node_id: str) -> str:
+        """The id ``node_id`` resolves to after merges (itself if not merged or unknown)."""
+        seen = {node_id}
+        while (parent := self._merged_into(node_id)) is not None and parent not in seen:
+            node_id = parent
+            seen.add(node_id)
+        return node_id
+
+    def group_ids(self, node_id: str) -> list[str]:
+        """The surviving entity first, then everything merged into it, directly or through another."""
+        found = [self.canonical_id(node_id)]
+        for current in found:  # grows while walking
+            found += [r[0] for r in self._conn.execute(
+                "SELECT id FROM nodes WHERE merged_into = ? ORDER BY seq", (current,)) if r[0] not in found]
+        return found
+
+    def aliases(self, node_id: str) -> list[str]:
+        """Other names: titles of the merged members, without repeats or the survivor's own title."""
+        nodes = [self.get_node(i) for i in self.group_ids(node_id)]
+        seen: set[str] = set()
+        out: list[str] = []
+        for i, node in enumerate(n for n in nodes if n is not None):
+            key = normalize_for_match(node.title)
+            if key not in seen and i > 0:
+                out.append(node.title)
+            seen.add(key)
+        return out
+
+    def _entity(self, project_id: str, node_id: str) -> NodeRow:
+        node = self.get_node(node_id)
+        if node is None or node.project_id != project_id:
+            raise ValueError("entity not found")
+        if node.type != "Entity":
+            raise ValueError("only entities can be merged")
+        return node
+
+    def merge_entities(self, project_id: str, a_id: str, b_id: str, *, actor: str) -> tuple[str, str]:
+        """Make two entities one. The older survives. Returns (survivor_id, merged_id)."""
+        if not actor.startswith(HUMAN_ACTOR_PREFIX):
+            raise PermissionError(f"only human: actors may merge entities (got {actor!r})")
+        with self.transaction():
+            self._entity(project_id, a_id)
+            self._entity(project_id, b_id)
+            a, b = self.canonical_id(a_id), self.canonical_id(b_id)
+            if a == b:
+                raise ValueError("already the same entity")
+            if "rejected" in (self._entity(project_id, a).status, self._entity(project_id, b).status):
+                raise ValueError("a rejected entity cannot be merged")
+            survivor, merged = [r[0] for r in self._conn.execute(
+                "SELECT id FROM nodes WHERE id IN (?, ?) ORDER BY seq", (a, b))]
+            self._conn.execute("UPDATE nodes SET merged_into = ?, updated_at = ? WHERE id = ?",
+                               (survivor, _now(), merged))
+            self._log("merge", merged, actor, {"into": survivor})
+            self._log("merge", survivor, actor, {"absorbed": merged})
+        return survivor, merged
+
+    def unmerge_entity(self, project_id: str, node_id: str, *, actor: str) -> str:
+        """Undo the merge of ``node_id``. Returns the entity it had been merged into."""
+        if not actor.startswith(HUMAN_ACTOR_PREFIX):
+            raise PermissionError(f"only human: actors may unmerge entities (got {actor!r})")
+        with self.transaction():
+            self._entity(project_id, node_id)
+            parent = self._merged_into(node_id)
+            if parent is None:
+                raise ValueError("this entity is not merged into another one")
+            now = _now()
+            self._conn.execute("UPDATE nodes SET merged_into = NULL, updated_at = ? WHERE id = ?", (now, node_id))
+            # a human just said they differ, so the same pair is never proposed again
+            self._conn.execute(
+                "UPDATE entity_matches SET status = 'rejected', decided_at = ? WHERE status = 'confirmed' "
+                "AND ((node_id = ? AND target_id = ?) OR (node_id = ? AND target_id = ?))",
+                (now, node_id, parent, parent, node_id),
+            )
+            self._log("unmerge", node_id, actor, {"from": parent})
+        return parent
 
     def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
         """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.
@@ -616,7 +716,7 @@ class Store:
             " SELECT ?, 0"
             " UNION"
             " SELECT CASE WHEN e.src_id = w.id THEN e.dst_id ELSE e.src_id END, w.depth + 1"
-            " FROM walk w JOIN edges e ON (e.src_id = w.id OR e.dst_id = w.id)"
+            " FROM walk w JOIN graph_edges e ON (e.src_id = w.id OR e.dst_id = w.id)"
             " WHERE w.depth < ? AND e.project_id = ?" + type_filter +
             ") "
             f"SELECT {_NODE_COLS}, MIN(walk.depth) AS d FROM walk JOIN nodes n ON n.id = walk.id"
@@ -713,7 +813,7 @@ class Store:
         """
         kinds = ", ".join("?" * len(HUMAN_REVIEW_KINDS))
         rows = self._conn.execute(
-            f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' "
+            f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.status != 'rejected' AND n.merged_into IS NULL "
             "AND (n.needs_human = 1 OR n.status = 'unverified') "
             "AND (n.type != 'Session' OR n.needs_human = 1) "
             + ("AND n.id = ? " if only_id is not None else "")
@@ -730,14 +830,14 @@ class Store:
     # ---- viewer reads (project-scoped, parameterized) -------------------------------------------
 
     def get_edge(self, edge_id: str) -> EdgeRow | None:
-        row = self._conn.execute(f"SELECT {_EDGE_COLS} FROM edges WHERE id = ?", (edge_id,)).fetchone()
+        row = self._conn.execute(f"SELECT {_EDGE_COLS} FROM graph_edges WHERE id = ?", (edge_id,)).fetchone()
         return _edge_row(row) if row else None
 
     def pending_edges(self, project_id: str, *, only_id: str | None = None) -> list[EdgeRow]:
         """Reviewable relationships awaiting a decision: status ``unverified``, not the structural
         ``MADE_IN`` type, and neither end ``rejected``. The single definition used by page and terminal."""
         rows = self._conn.execute(
-            f"SELECT {_EDGE_COLS_E} FROM edges e JOIN nodes s ON s.id = e.src_id "
+            f"SELECT {_EDGE_COLS_E} FROM graph_edges e JOIN nodes s ON s.id = e.src_id "
             "JOIN nodes d ON d.id = e.dst_id WHERE e.project_id = ? AND e.status = 'unverified' "
             "AND e.type != 'MADE_IN' AND s.status != 'rejected' AND d.status != 'rejected' "
             + ("AND e.id = ? " if only_id is not None else "")
@@ -781,7 +881,7 @@ class Store:
     def list_nodes(
         self, project_id: str, *, statuses: Collection[str] | None = None, limit: int | None = None
     ) -> list[NodeRow]:
-        sql = f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ?"
+        sql = f"SELECT {_NODE_COLS} FROM nodes n WHERE n.project_id = ? AND n.merged_into IS NULL"
         params: list[Any] = [project_id]
         if statuses is not None:
             if not statuses:
@@ -805,7 +905,7 @@ class Store:
         out: dict[str, EdgeRow] = {}
         for i in range(0, len(ids), _CHUNK):
             chunk = ids[i : i + _CHUNK]
-            sql = f"SELECT {_EDGE_COLS} FROM edges WHERE project_id = ? AND src_id IN ({', '.join('?' * len(chunk))})"
+            sql = f"SELECT {_EDGE_COLS} FROM graph_edges WHERE project_id = ? AND src_id IN ({', '.join('?' * len(chunk))})"
             params: list[Any] = [project_id, *chunk]
             if statuses is not None:
                 sql += f" AND status IN ({', '.join('?' * len(statuses))})"
@@ -830,7 +930,7 @@ class Store:
             chunk = ids[i : i + _CHUNK]
             marks = ", ".join("?" * len(chunk))
             rows = self._conn.execute(
-                f"SELECT src_id, dst_id FROM edges WHERE project_id = ? AND status != 'rejected' "
+                f"SELECT src_id, dst_id FROM graph_edges WHERE project_id = ? AND status != 'rejected' "
                 f"AND (src_id IN ({marks}) OR dst_id IN ({marks}))",
                 [project_id, *chunk, *chunk],
             ).fetchall()
@@ -917,10 +1017,11 @@ class Store:
         """
         rows = self._conn.execute(
             f"SELECT DISTINCT {_NODE_COLS}, n.seq FROM nodes n "
-            "JOIN edges e2 ON e2.src_id = n.id AND e2.type = 'AFFECTS' AND e2.status != 'rejected' "
-            "JOIN edges e1 ON e1.dst_id = e2.dst_id AND e1.type = 'AFFECTS' AND e1.status != 'rejected' "
+            "JOIN graph_edges e2 ON e2.src_id = n.id AND e2.type = 'AFFECTS' AND e2.status != 'rejected' "
+            "JOIN graph_edges e1 ON e1.dst_id = e2.dst_id AND e1.type = 'AFFECTS' AND e1.status != 'rejected' "
             "WHERE e1.src_id = ? AND e1.project_id = ? AND e2.project_id = ? "
             "AND n.project_id = ? AND n.type = 'Decision' AND n.status != 'rejected' AND n.id != ? "
+            "AND n.merged_into IS NULL "
             "ORDER BY n.seq DESC",
             (decision_id, project_id, project_id, project_id, decision_id),
         ).fetchall()

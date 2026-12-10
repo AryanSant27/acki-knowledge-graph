@@ -29,8 +29,8 @@ def _edge_dict(e: EdgeRow, pending: set[str]) -> dict[str, Any]:
             "pending": e.id in pending}
 
 
-def _prov(store: Store, record_id: str) -> list[dict[str, str]]:
-    return [{"session_id": p.session_id, "turn_uuid": p.turn_uuid, "quote": p.quote}
+def _prov(store: Store, record_id: str) -> list[dict[str, str | None]]:
+    return [{"session_id": p.session_id, "turn_uuid": p.turn_uuid, "quote": p.quote, "said_at": p.said_at}
             for p in store.provenance_for(record_id)]
 
 

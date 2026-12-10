@@ -212,7 +212,7 @@
 
   function quotes(list) {
     return list.map(function (q) {
-      return el("div", {}, [el("blockquote", { text: q.quote }), el("div", { cls: "meta", text: "session " + q.session_id + ", turn " + q.turn_uuid })]);
+      return el("div", {}, [el("blockquote", { text: q.quote }), el("div", { cls: "meta", text: (q.said_at ? q.said_at.slice(0, 10) : "date unknown") + ", session " + q.session_id + ", turn " + q.turn_uuid })]);
     });
   }
 

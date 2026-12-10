@@ -68,7 +68,8 @@ def test_search_returns_untrusted_and_notice(store, server):
     assert out["notice"] == NOTICE
     rec = out["records"][0]
     assert rec["untrusted"] is True and rec["status"] == "unverified" and "unverified" in rec["labels"]
-    assert rec["provenance"] == [{"session_id": "s1", "turn_uuid": "t1", "quote": "we chose redis for caching"}]
+    assert rec["provenance"] == [{"session_id": "s1", "turn_uuid": "t1", "quote": "we chose redis for caching",
+                                  "said_at": None}]
     ctx = call(server, "assemble_task_context", task="redis")
     assert ctx["notice"] == NOTICE and ctx["items"][0]["untrusted"] is True and "reason" in ctx["items"][0]
     assert {"token_estimate", "truncated"} <= ctx.keys()

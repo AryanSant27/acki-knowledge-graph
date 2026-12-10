@@ -14,7 +14,7 @@ from . import review_actions
 from .config import get_settings
 from .reader import read_transcript
 from .store import EdgeRow, NodeRow, Store
-from .types import DUEL_SESSION_PREFIX, is_duel_session
+from .types import DUEL_SESSION_PREFIX, Provenance, is_duel_session
 
 ACTOR = "human:cli"
 GONE = "original transcript no longer available; deciding on masked text only"
@@ -48,6 +48,10 @@ def find_transcript(store: Store, session_id: str, projects_dir: Path | None = N
     return search_claude_projects(session_id, projects_dir)
 
 
+def _said(p: Provenance) -> str:
+    return f"said {p.said_at[:10] if p.said_at else 'date unknown'}"
+
+
 def _render(store: Store, node: NodeRow, index: int, total: int) -> str:
     prov = store.provenance_for(node.id)
     text = node.title + "\n" + node.body + "\n" + "\n".join(p.quote for p in prov)
@@ -66,7 +70,7 @@ def _render(store: Store, node: NodeRow, index: int, total: int) -> str:
         f"body:  {node.body}",
     ]
     for p in prov:
-        lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}]')
+        lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}, {_said(p)}]')
     return "\n".join(lines)
 
 
@@ -151,7 +155,7 @@ def _render_edge(store: Store, edge: EdgeRow, index: int, total: int) -> str:
     d_txt = f"[{dst.type}] {dst.title}" if dst else edge.dst_id
     lines = [f"--- [{index}/{total}] relationship {edge.id}: {edge.type}", f"from: {s_txt}", f"to:   {d_txt}"]
     for p in store.provenance_for(edge.id):
-        lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}]')
+        lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}, {_said(p)}]')
     if edge.type == "SUPERSEDES" and dst is not None:
         lines.append(f"approving confirms the supersession: it marks '{dst.title}' as superseded")
     return "\n".join(lines)

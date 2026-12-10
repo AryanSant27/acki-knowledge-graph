@@ -148,3 +148,15 @@ def test_queued_sessions_run_oldest_first(env, monkeypatch, capsys):
     assert cli.main(["ingest", "--all"]) == 0
     out = capsys.readouterr().out
     assert out.index("bbb: ok") < out.index("aaa: ok")
+
+
+from acki_kg.reviewloop import _render
+from acki_kg.viewer.api import _prov
+
+
+def test_review_and_viewer_show_when_it_was_said(store):
+    dated = store.add_node("p", "Decision", "Redis", "b", provenance=[prov("2026-11-03T10:00:00.000000+00:00")])
+    undated = store.add_node("p", "Decision", "SQLite", "b", provenance=[prov(None)])
+    assert "said 2026-11-03]" in _render(store, store.get_node(dated), 1, 1)
+    assert "said date unknown]" in _render(store, store.get_node(undated), 1, 1)
+    assert _prov(store, dated)[0]["said_at"] == "2026-11-03T10:00:00.000000+00:00"

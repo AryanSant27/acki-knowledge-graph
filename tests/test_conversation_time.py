@@ -75,3 +75,44 @@ def test_duel_ingest_records_event_time(tmp_path, store):
     ingest_duel(store, FakeLlm(), Settings(db_path=tmp_path / "kg.db"),
                 duel=duel, project=Project("p", tmp_path, "t"))
     assert all_times(store) and set(all_times(store)) == {"2026-12-01T10:00:00.000000+00:00"}
+
+
+import json
+
+from acki_kg.retrieval import Retrieval
+
+NOV_3, NOV_18 = "2026-11-03T10:00:00Z", "2026-11-18T10:00:00Z"
+
+
+def decide(store, tmp_path, sid, when, title):
+    text = f"We decided: {title} for the caching layer."
+    path = tmp_path / f"{sid}.jsonl"
+    path.write_text(json.dumps({
+        "type": "assistant", "uuid": f"{sid}-a", "sessionId": sid, "cwd": str(tmp_path), "timestamp": when,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}) + "\n", encoding="utf-8")
+
+    class Llm:
+        def complete(self, prompt, *, system, model):
+            if "supersede" in system:
+                return '{"supersedes": true, "reason": "same cache"}'
+            base = {"quote": text, "turn_uuid": f"{sid}-a"}
+            return json.dumps({"records": [
+                {"local_id": "d", "type": "Decision", "title": title, "body": title, "confidence": 0.9, **base},
+                {"local_id": "e", "type": "Entity", "title": "caching layer", "body": "c", "confidence": 0.9, **base},
+            ], "edges": [{"src_local_id": "d", "type": "AFFECTS", "dst_local_id": "e", **base}]})
+
+    ingest_session(store, Llm(), Settings(db_path=tmp_path / "kg.db"), transcript_path=path,
+                   project=Project("p", tmp_path, "t"))
+
+
+@pytest.mark.parametrize("order", [("old", "new"), ("new", "old")])
+def test_supersession_points_from_later_to_earlier_in_any_ingest_order(tmp_path, store, order):
+    talks = {"old": (NOV_3, "Use Redis"), "new": (NOV_18, "Switch to write-through caching")}
+    for sid in order:
+        decide(store, tmp_path, sid, *talks[sid])
+    ids = {n.title: n.id for n in store.list_nodes("p") if n.type == "Decision"}
+    newer, older = ids["Switch to write-through caching"], ids["Use Redis"]
+    assert store.find_edge("p", newer, "SUPERSEDES", older)
+    assert not store.find_edge("p", older, "SUPERSEDES", newer)
+    history = [v.title for v in Retrieval(store).get_decision_history("p", newer)]
+    assert history == ["Use Redis", "Switch to write-through caching"]

@@ -18,13 +18,18 @@ WHAT TO EXTRACT (precision over recall; do not extract every statement):
 - Alternative: an option considered or rejected.
 - Observation: a notable finding or fact established.
 - Evidence: a result, measurement, error or test outcome supporting something.
-- Entity: a component, module or system concept.
+- Entity: a thing the project is made of or depends on: a component, service, module, class, library, tool, data store or file format.
 - Artifact: a file, commit or other produced artifact.
 - Task: a concrete work item.
 
 EVIDENCE: every item needs a `quote` copied VERBATIM and exactly from the text of one turn (including any [REDACTED:...] markers as written), and the `turn_uuid` of the turn that contains it. Never paraphrase quotes. If you cannot quote it, omit it.
 
-EDGES: type is one of CONSIDERED, SUPPORTED_BY, AFFECTS, IMPLEMENTED_IN, SUPERSEDES, REFERENCES. src_local_id and dst_local_id refer to local_id values of records you emit. Each edge also needs a verbatim quote and turn_uuid.
+COMPONENTS: decisions are found again through the things they are about, so for EVERY Decision:
+1. emit an Entity for each thing it is about (usually one or two), and
+2. emit an AFFECTS edge with the Decision as src and that Entity as dst. The edge may reuse the Decision's quote, and so may the Entity if that quote names it.
+Title an Entity with the shortest name the transcript uses for it ("Redis", "auth service", "CachingDecorator"), never a description such as "the caching approach". Emit each Entity once and reuse its local_id for every edge to it. The precision rule above does not mean skipping these.
+
+EDGES: type is one of CONSIDERED, SUPPORTED_BY, AFFECTS, IMPLEMENTED_IN, SUPERSEDES, REFERENCES. Direction: Decision AFFECTS Entity; Decision CONSIDERED Alternative; Decision SUPPORTED_BY Evidence. src_local_id and dst_local_id refer to local_id values of records you emit. Each edge also needs a verbatim quote and turn_uuid.
 
 OUTPUT: ONLY a single JSON object, no prose, matching:
 {"records":[{"local_id":str,"type":"Decision|Observation|Alternative|Evidence|Artifact|Entity|Task","title":str,"body":str,"quote":str,"turn_uuid":str,"confidence":number 0..1}],

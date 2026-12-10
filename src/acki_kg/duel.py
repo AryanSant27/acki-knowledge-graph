@@ -10,8 +10,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .types import NodeType
+
 SCHEMA_ID = "acki.event/v1"
 MAX_BYTES = 10 * 1024 * 1024
+TITLE_CHARS = 120
 _SAFE_ROOM_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -114,4 +117,36 @@ def read_duel(room_dir: Path) -> Duel:
         closed_event_id=closed_id, lost=(room_dir / "lost").is_file(),
         workspace=str(workspace) if workspace else None,
         participants=tuple(participants), line_count=len(lines),
+    )
+
+
+@dataclass(frozen=True)
+class Conclusion:
+    type: NodeType  # "Decision" or "Task"
+    title: str
+    body: str
+    quote: str
+    event_id: str
+
+
+def map_conclusion(duel: Duel) -> Conclusion:
+    """The one record a duel's ending produces, without an LLM. Unmasked: the caller masks it."""
+    res = duel.resolution or {}
+    if res.get("error") == "undecryptable":
+        raise DuelError("resolution is undecryptable")
+    text = str(res.get("text") or "").strip()
+    outcome = str(res.get("outcome") or ("room lost" if duel.lost else "not closed"))
+    dissent = [str(d) for d in (res.get("dissent") or [])]
+    agreed = bool(text) and outcome == "agreed" and res.get("peer_acknowledged") is True and not dissent
+    lines = [text or "No conclusion was recorded."]
+    if res.get("basis"):
+        lines.append(f"Basis: {res['basis']}")
+    lines.append(f"Duel outcome: {outcome}; concluded by {res.get('concluded_by_label') or '-'}; "
+                 f"participants: {', '.join(duel.participants) or '-'}")
+    lines += [f"Dissent: {d}" for d in dissent]
+    title = text.split("\n")[0] if agreed else f"Open question: {duel.topic}"
+    return Conclusion(
+        type="Decision" if agreed else "Task", title=title[:TITLE_CHARS], body="\n\n".join(lines),
+        quote=text or duel.topic,
+        event_id=duel.closed_event_id if text and duel.closed_event_id else duel.topic_event_id,
     )

@@ -48,7 +48,7 @@ def test_version_5_database_upgrades_and_keeps_rows(tmp_path):
     for _ in range(2):
         with Store(path) as s:
             assert s.provenance_for(nid)[0].said_at is None
-            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(6,)]
+            assert s._conn.execute("SELECT version FROM schema_version").fetchall() == [(7,)]
 
 
 from acki_kg.config import Settings

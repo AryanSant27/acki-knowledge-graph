@@ -397,12 +397,38 @@ def _cmd_status(settings: Settings) -> int:
         print(f"records: {total} ({detail})")
         print(f"review backlog: {len(store.review_queue(pid))}")
         print(f"pending relationships: {len(store.pending_edges(pid))}")
+        print(f"proposed matches: {len(store.pending_matches(pid))}")
         from .evaluation import audit_sample
 
         due = len(audit_sample(store, pid, n=5))
         if due > 0:
             print(f"{due} auto-approved records due for spot-check (run `acki eval label`)")
     return 0
+
+
+# ---- entities ------------------------------------------------------------------
+
+def _cmd_entities(settings: Settings, args: argparse.Namespace) -> int:
+    from . import review_actions
+
+    pid = resolve_project(Path.cwd()).project_id
+    with _open_store(settings) as store:
+        if args.entities_command == "list":
+            found = [n for n in store.list_nodes(pid) if n.type == "Entity" and n.status != "rejected"]
+            if not found:
+                print("no entities in this project")
+            for node in sorted(found, key=lambda n: n.title.casefold()):
+                print(f"{node.id}  {node.title}")
+                others = [store.get_node(i) for i in store.group_ids(node.id)[1:]]
+                if others:
+                    print("    also known as: " + ", ".join(f"{o.title} [{o.id}]" for o in others if o))
+            return 0
+        if args.entities_command == "merge":
+            result = review_actions.merge(store, pid, args.first, args.second, actor="human:cli")
+        else:
+            result = review_actions.unmerge(store, pid, args.id, actor="human:cli")
+        print(result.message)
+        return 0 if result.ok else 1
 
 
 # ---- review --------------------------------------------------------------------
@@ -482,6 +508,14 @@ def _parser() -> argparse.ArgumentParser:
         sp = evsub.add_parser(name, help=text)
         sp.add_argument("--n", type=int, default=25, help="sample size (default 25)")
     evsub.add_parser("report", help="precision report; tightens the threshold if the audit demands it")
+    ent = sub.add_parser("entities", help="list, merge and unmerge entities")
+    entsub = ent.add_subparsers(dest="entities_command", required=True)
+    entsub.add_parser("list", help="entities of this project and their other names")
+    mg = entsub.add_parser("merge", help="say that two entities are the same thing")
+    mg.add_argument("first")
+    mg.add_argument("second")
+    um = entsub.add_parser("unmerge", help="undo a merge")
+    um.add_argument("id", help="the entity that was merged away")
     vw = sub.add_parser("view", help="open the local graph viewer in your browser")
     vw.add_argument("--port", type=int, default=None, help="port to listen on (default: a free one)")
     vw.add_argument("--no-open", action="store_true", help="do not open the browser")
@@ -529,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_status(settings)
     if args.command == "review":
         return _cmd_review(settings)
+    if args.command == "entities":
+        return _cmd_entities(settings, args)
     if args.command == "eval":
         return _cmd_eval(settings, args)
     return 2  # pragma: no cover - argparse rejects unknown commands

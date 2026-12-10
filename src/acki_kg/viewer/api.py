@@ -69,11 +69,26 @@ def graph_payload(store: Store, project_id: str, *, filter: Literal["pending", "
     }
 
 
+def _matches(store: Store, project_id: str, record_id: str) -> list[dict[str, str]]:
+    out = []
+    for m in store.pending_matches(project_id):
+        if record_id not in (m.node_id, m.target_id):
+            continue
+        other = store.get_node(m.target_id if record_id == m.node_id else m.node_id)
+        if other is not None:
+            out.append({"match_id": m.id, "other_id": other.id, "other_title": other.title, "quote": m.quote})
+    return out
+
+
 def record_payload(store: Store, retrieval: Retrieval, project_id: str, record_id: str) -> dict[str, Any] | None:
     view = retrieval.get_record(project_id, record_id)
-    node = store.get_node(record_id)
-    if view is None or node is None:
+    if view is None:
         return None
+    record_id = view.id  # a merged entity is shown as its survivor
+    node = store.get_node(record_id)
+    if node is None:
+        return None
+    merged = [store.get_node(i) for i in store.group_ids(record_id)[1:]]
     connections = []
     for e in store.get_edges(record_id):
         if e.project_id != project_id:
@@ -90,7 +105,10 @@ def record_payload(store: Store, retrieval: Retrieval, project_id: str, record_i
         "confidence": view.confidence, "labels": view.labels, "needs_human": node.needs_human,
         "pending": store.is_pending_node(project_id, record_id),
         "flag_note": "sensitive content was flagged and masked; publishing needs care" if node.needs_human else "",
-        "provenance": _prov(store, record_id), "connections": connections, "history": _history(store, record_id),
+        "provenance": [p for i in store.group_ids(record_id) for p in _prov(store, i)],
+        "connections": connections, "history": _history(store, record_id),
+        "aliases": view.aliases, "matches": _matches(store, project_id, record_id),
+        "merged": [{"id": n.id, "title": n.title} for n in merged if n is not None],
     }
 
 

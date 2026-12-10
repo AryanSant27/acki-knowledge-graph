@@ -19,10 +19,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import Settings
+from .entities import KnownEntity, load_known, select_known
 from .extractor import chunk_turns, extract_chunk
 from .llm import LlmClient, LlmError
 from .project import Project
-from .prompts import EXTRACT_SYSTEM
+from .prompts import EXTRACT_SYSTEM, known_entities_preface
 from .quotes import normalize_for_match, validate_quote
 from .review import signals_for
 from .reader import read_session_meta, read_transcript
@@ -58,6 +59,7 @@ class _Record:
     needs_human: bool
     provenance: Provenance
     node_id: str | None = None
+    same_as: str | None = None  # id of the existing entity the model says this is
 
 
 @dataclass
@@ -124,7 +126,8 @@ def _evidence_ok(quote: str, turn_uuid: str, chunk_uuids: set[str],
 def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str,
              masked_turns: list[Turn], flagged_turns: set[str], *, system: str = EXTRACT_SYSTEM,
              preface: str = "", seed: dict[str, _Record] | None = None,
-             drop_types: frozenset[str] = frozenset()) -> _Extracted:
+             drop_types: frozenset[str] = frozenset(),
+             known: list[KnownEntity] | None = None) -> _Extracted:
     """``seed`` are records the model may link to by local id but cannot replace."""
     out = _Extracted()
     masked_text: dict[str, list[str]] = {}
@@ -136,7 +139,10 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
         if not chunk:
             continue
         chunk_uuids = {t.uuid for t in chunk}
-        res = extract_chunk(client, chunk, settings.extractor_model, system=system, preface=preface)
+        chosen = select_known(known or [], " ".join(t.text for t in chunk))
+        offered = {f"k{i}": e for i, e in enumerate(chosen, 1)}
+        res = extract_chunk(client, chunk, settings.extractor_model, system=system,
+                            preface=preface + known_entities_preface(list(offered.items())))
         local: dict[str, _Record] = dict(seed or {})
         for r in res.records:
             if r.type in drop_types:
@@ -152,6 +158,8 @@ def _extract(client: LlmClient, settings: Settings, session_id: str, run_id: str
                 needs_human=r.turn_uuid in flagged_turns or f1 or f2 or f3,
                 provenance=Provenance(session_id, r.turn_uuid, quote, run_id, said.get(r.turn_uuid)),
             )
+            if r.type == "Entity" and r.same_as in offered:
+                rec.same_as = offered[r.same_as].node_id
             out.records.append(rec)
             local.setdefault(r.local_id, rec)
         for e in res.edges:
@@ -210,7 +218,8 @@ def ingest_session(
     masked_turns, flagged_turns = _mask_turns(read.turns)
     counting = _CountingClient(client)
     try:
-        extracted = _extract(counting, settings, session_id, run_id, masked_turns, flagged_turns)
+        extracted = _extract(counting, settings, session_id, run_id, masked_turns, flagged_turns,
+                             known=load_known(store, pid))
     finally:
         report.llm_calls = counting.calls
     session_prov, session_flagged = _session_seed(path, cursor, read.turns, session_id, run_id)
@@ -262,6 +271,9 @@ def _write_extracted(store: Store, pid: str, session_node: str, extracted: _Extr
                 needs_human=rec.needs_human, actor=ACTOR,
             )
             report.nodes_created += 1
+            if rec.same_as is not None:  # a new name for something known: a human decides
+                store.propose_match(pid, rec.node_id, rec.same_as, session_id=rec.provenance.session_id,
+                                    quote=rec.provenance.quote)
             if rec.type == "Decision":
                 new_decisions.append(rec.node_id)
         else:

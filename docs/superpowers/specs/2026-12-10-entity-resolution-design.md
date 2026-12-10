@@ -67,9 +67,9 @@ new Entity mention
 - A merge sets `merged_into` on one entity, pointing at the surviving one. No node, edge or source is moved or deleted.
 - Everything that reads the graph resolves an entity to its survivor and treats the edges of all merged entities as the survivor's.
 - The survivor defaults to the older entity. [Call]
-- The merged entity's name becomes an alias of the survivor.
+- The merged entity's name becomes an alias of the survivor, derived from the merge.
 - Chains resolve to the end. A merge that would make a loop is refused.
-- Unmerge clears the pointer and removes the alias that merge added. Because nothing moved, the graph is as before.
+- Unmerge clears the pointer, which also removes the alias. Because nothing moved, the graph is as before.
 - Only a `human:` actor can merge or unmerge. Both are written to the event log.
 
 ### 4.4 Reviewing
@@ -78,23 +78,24 @@ new Entity mention
 - `acki entities list` shows entities with their aliases. `acki entities merge <id> <id>` and `acki entities unmerge <id>` work without a proposal.
 - `acki status` shows the number of proposed matches.
 
-## 5. Data (schema version 6)
+## 5. Data (schema version 7)
 
 Additive only; no existing table is rebuilt.
 
 | Change | Purpose |
 |---|---|
 | `nodes.merged_into TEXT NULL` | Points at the surviving entity |
-| `entity_aliases(project_id, alias_key, alias, node_id, created_by, created_at)`, unique on `(project_id, alias_key)` | Confirmed other names. `alias_key` uses the existing `normalize_for_match` |
 | `entity_matches(id, project_id, node_id, target_id, status, session_id, quote, created_at, decided_at)`, unique on the pair | Proposed, confirmed and rejected matches |
 
-A separate table is used because adding a `SAME_AS` edge type would mean rebuilding `edges` to change its type constraint. [Call]
+Aliases need no table: they are the names of the entities merged into the survivor, so unmerging removes them by itself. [Call, made while planning]
+
+A separate table is used for matches because adding a `SAME_AS` edge type would mean rebuilding `edges` to change its type constraint. [Call]
 
 ## 6. What changes
 
 | Module | Change |
 |---|---|
-| `store.py`, `schema.sql` | Migration, alias lookup in `find_node` for entities, resolve-to-survivor, merge and unmerge |
+| `store.py`, `schema.sql` | Migration, `find_node` returns the survivor, views that resolve to the survivor, merge and unmerge |
 | `prompts.py`, `extractor.py` | Known-entities block, `same_as` |
 | `pipeline.py` | Select entities per chunk, record proposals |
 | `retrieval.py` | Search, related records and task context resolve merged entities |
@@ -107,7 +108,6 @@ Existing duplicates are not changed by the upgrade. They can be merged with `ack
 ## 7. Edge cases
 - Two ingests propose the same pair: one row.
 - A proposal whose entity was since rejected or merged is dropped from the queue.
-- An alias that equals another entity's title: refused, with a message naming that entity.
 - A merge leaves a self-relationship (both ends resolve to the survivor): it is hidden, not deleted.
 - The model proposes a match for an entity that already matched by title or alias: ignored.
 
@@ -121,7 +121,7 @@ Existing duplicates are not changed by the upgrade. They can be merged with `ack
 7. A `same_as` naming an unknown id, another project's entity or a non-entity record is ignored.
 8. A flagged entity never appears in a prompt.
 9. Two decisions affecting two merged entities are compared by the supersession pass.
-10. A version 5 database upgrades with all data intact, and the existing tests pass.
+10. A version 6 database upgrades with all data intact, and the existing tests pass.
 
 ## 9. Risks
 - **The model over-matches.** Contained by human confirmation. If most proposals are rejected, tighten the prompt.

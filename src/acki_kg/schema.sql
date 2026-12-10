@@ -1,4 +1,4 @@
--- acki_kg schema, version 6 (v6: provenance.said_at; v4: labels.source; v3: review_log; v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
+-- acki_kg schema, version 7 (v7: entity merges; v6: provenance.said_at; v4: labels.source; v3: review_log; v2: INSERT OR REPLACE guards, provenance delete guard). Applied by Store when schema_version is absent or older; idempotent.
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     confirmed_in_session INTEGER NOT NULL DEFAULT 0 CHECK (confirmed_in_session IN (0, 1)),
     corroborating_turns INTEGER NOT NULL DEFAULT 0 CHECK (corroborating_turns >= 0),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    merged_into TEXT  -- an Entity merged into another one points at it; nothing else moves
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_project_status ON nodes(project_id, status);
 
@@ -149,3 +150,31 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_record ON events(record_id, id);
+
+CREATE TABLE IF NOT EXISTS entity_matches (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes(id),
+    target_id TEXT NOT NULL REFERENCES nodes(id),
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed','confirmed','rejected')),
+    session_id TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE (node_id, target_id)
+);
+
+-- every node id with the id it resolves to after merges
+CREATE VIEW IF NOT EXISTS canonical_nodes AS
+WITH RECURSIVE c(id, root) AS (
+    SELECT id, id FROM nodes WHERE merged_into IS NULL
+    UNION ALL
+    SELECT n.id, c.root FROM nodes n JOIN c ON n.merged_into = c.id
+)
+SELECT id, root FROM c;
+
+-- edges as readers see them; a relationship a merge turned into a self-loop is hidden
+CREATE VIEW IF NOT EXISTS graph_edges AS
+SELECT e.id, e.project_id, a.root AS src_id, e.type, b.root AS dst_id, e.status, e.created_at, e.updated_at
+FROM edges e JOIN canonical_nodes a ON a.id = e.src_id JOIN canonical_nodes b ON b.id = e.dst_id
+WHERE a.root != b.root OR e.src_id = e.dst_id;

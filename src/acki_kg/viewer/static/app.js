@@ -233,6 +233,22 @@
     if (r.flag_note) { p.appendChild(el("div", { cls: "warn", text: r.flag_note })); }
     p.appendChild(el("div", { cls: "meta", text: confidenceText(r.confidence) }));
     p.appendChild(el("div", { cls: "body", text: r.body }));
+    if (r.aliases.length) { p.appendChild(el("div", { cls: "meta", text: "Also known as: " + r.aliases.join(", ") })); }
+    r.matches.forEach(function (m) {
+      var url = "/api/match/" + encodeURIComponent(m.match_id);
+      p.appendChild(el("div", { cls: "warn", text: "Possibly the same as " + m.other_title }));
+      p.appendChild(el("blockquote", { text: m.quote }));
+      p.appendChild(el("div", { cls: "actions" }, [
+        el("button", { type: "button", cls: "primary", text: "Same thing", onclick: function () { act(url + "/confirm"); } }),
+        el("button", { type: "button", text: "Keep separate", onclick: function () { act(url + "/reject"); } }),
+        el("button", { type: "button", cls: "link", text: "show it", onclick: function () { selectRecord(m.other_id); } }),
+      ]));
+    });
+    r.merged.forEach(function (m) {
+      p.appendChild(el("div", { cls: "actions" }, [
+        el("button", { type: "button", text: "Unmerge " + m.title, onclick: function () { act("/api/record/" + encodeURIComponent(m.id) + "/unmerge"); } }),
+      ]));
+    });
     p.appendChild(el("h3", { text: "Source quotes (masked)" }));
     quotes(r.provenance).forEach(function (q) { p.appendChild(q); });
     var off = INACTIVE.indexOf(r.status) >= 0;

@@ -21,7 +21,7 @@ truncated.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from acki_kg.store import HIDDEN_STATUSES, EdgeRow, NodeRow, Store
 from acki_kg.types import EdgeType, Provenance
@@ -41,6 +41,7 @@ class RecordView:
     provenance: list[Provenance]
     labels: list[str]
     untrusted: bool = True
+    aliases: list[str] = field(default_factory=list)  # names of entities merged into this one
 
 
 @dataclass(frozen=True)
@@ -99,13 +100,16 @@ class Retrieval:
         return labels
 
     def _view(self, n: NodeRow) -> RecordView:
+        provenance = [p for i in self._store.group_ids(n.id) for p in self._store.provenance_for(i)]
         return RecordView(
             id=n.id, type=n.type, title=n.title, body=n.body, status=n.status,
-            confidence=n.confidence, provenance=self._store.provenance_for(n.id), labels=self.node_labels(n),
+            confidence=n.confidence, provenance=provenance, labels=self.node_labels(n),
+            aliases=self._store.aliases(n.id),
         )
 
     def _node(self, project_id: str, node_id: str) -> NodeRow | None:
-        n = self._store.get_node(node_id)
+        """The record ``node_id`` stands for: a merged entity resolves to its survivor."""
+        n = self._store.get_node(self._store.canonical_id(node_id))
         return n if n is not None and n.project_id == project_id else None
 
     def _edges(self, project_id: str, node_id: str, history: bool) -> list[EdgeRow]:
@@ -137,10 +141,11 @@ class Retrieval:
         include_history: bool = False,
     ) -> list[RecordView]:
         depth = max(1, min(3, int(depth)))
-        if self._node(project_id, record_id) is None:
+        start = self._node(project_id, record_id)
+        if start is None:
             return []
-        seen = {record_id}
-        frontier = [record_id]
+        seen = {start.id}
+        frontier = [start.id]
         out: list[RecordView] = []
         for _ in range(depth):
             nxt: list[str] = []

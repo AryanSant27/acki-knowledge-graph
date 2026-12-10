@@ -34,6 +34,18 @@ Claude Code gives plugin `SessionEnd` hooks a 1.5 s budget, and a plugin cannot 
 without a project folder is skipped until you run `acki ingest --duel <room_id>` from the project it
 belongs to.
 
+## Entities with several names
+
+When a conversation calls a known component by a new name, ingest proposes that they are the same.
+`acki review` (or the viewer) asks you; once you agree, either name finds the same record. You can
+also do it by hand, and undo it, because a merge moves and deletes nothing:
+
+```
+acki entities list
+acki entities merge <id> <id>
+acki entities unmerge <id>
+```
+
 ## Review
 
 `acki review` walks the human review queue for the current project: records that are still `unverified`, plus records flagged by the secret scanner (`needs_human`), that you have not decided since they last needed attention. Session bookkeeping records are left out unless flagged. Each record is shown with masked text only. Actions:

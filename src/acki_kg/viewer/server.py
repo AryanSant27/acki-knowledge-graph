@@ -190,7 +190,12 @@ def create_app(db_path: Path, *, token: str, port: int, monitor: IdleMonitor,
         try:
             project = known_project(store, data.get("project") if isinstance(data.get("project"), str) else None)
             actor = "human:web"
-            if kind == "record":
+            if kind == "match":
+                mfn = {"confirm": review_actions.confirm_match, "reject": review_actions.reject_match}.get(action)
+                if mfn is None:
+                    raise HttpError(404, "not_found")
+                result = mfn(store, project, rid, actor=actor)
+            elif kind == "record":
                 if action == "edit":
                     title, body = data.get("title"), data.get("body")
                     if not all(v is None or isinstance(v, str) for v in (title, body)):
@@ -198,7 +203,7 @@ def create_app(db_path: Path, *, token: str, port: int, monitor: IdleMonitor,
                     result = review_actions.edit_node(store, project, rid, title, body, actor=actor)
                 else:
                     fn = {"approve": review_actions.approve_node, "reject": review_actions.reject_node,
-                          "validate": review_actions.validate_node}.get(action)
+                          "validate": review_actions.validate_node, "unmerge": review_actions.unmerge}.get(action)
                     if fn is None:
                         raise HttpError(404, "not_found")
                     result = fn(store, project, rid, actor=actor)
@@ -217,7 +222,7 @@ def create_app(db_path: Path, *, token: str, port: int, monitor: IdleMonitor,
     @_guard_async
     async def act(request: Request) -> Response:
         data = await body_json(request)
-        kind = "record" if request.url.path.startswith("/api/record/") else "edge"
+        kind = request.url.path.split("/")[2]  # the routes allow only record, edge and match
         rid, action = request.path_params["rid"], request.path_params["action"]
         return await anyio.to_thread.run_sync(run_action, data, kind, rid, action)
 
@@ -232,6 +237,7 @@ def create_app(db_path: Path, *, token: str, port: int, monitor: IdleMonitor,
         Route("/api/search", search),
         Route("/api/record/{rid}/{action}", act, methods=["POST"]),
         Route("/api/edge/{rid}/{action}", act, methods=["POST"]),
+        Route("/api/match/{rid}/{action}", act, methods=["POST"]),
     ]
     return Starlette(routes=routes, middleware=[
         Middleware(SecurityMiddleware, token=token, port=port, monitor=monitor)])

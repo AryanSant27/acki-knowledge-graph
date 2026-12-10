@@ -13,7 +13,7 @@ from pathlib import Path
 from . import review_actions
 from .config import get_settings
 from .reader import read_transcript
-from .store import EdgeRow, NodeRow, Store
+from .store import EdgeRow, MatchRow, NodeRow, Store
 from .types import DUEL_SESSION_PREFIX, Provenance, is_duel_session
 
 ACTOR = "human:cli"
@@ -162,7 +162,8 @@ def _render_edge(store: Store, edge: EdgeRow, index: int, total: int) -> str:
 
 
 def _review_edges(store: Store, project_id: str, edges: list[EdgeRow], *, ask: Callable[[str], str],
-                  show: Callable[[str], None]) -> None:
+                  show: Callable[[str], None]) -> bool:
+    """False if the reviewer stopped."""
     show(f"{len(edges)} relationship(s) to review. {EDGE_HELP}")
     for i, listed in enumerate(edges, 1):
         edge = store.get_edge(listed.id)
@@ -174,7 +175,7 @@ def _review_edges(store: Store, project_id: str, edges: list[EdgeRow], *, ask: C
                 choice = ask("action [a/r/s/q]: ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 show("review stopped")
-                return
+                return False
             if choice in ("a", "r"):
                 if choice == "r":
                     result = review_actions.reject_edge(store, project_id, edge.id, actor=ACTOR)
@@ -192,9 +193,59 @@ def _review_edges(store: Store, project_id: str, edges: list[EdgeRow], *, ask: C
             if choice == "q":
                 store.log_review_action(edge.id, "quit", actor=ACTOR)
                 show("review stopped")
-                return
+                return False
             show(EDGE_HELP)
     show("end of relationship review")
+    return True
+
+
+MATCH_HELP = "actions: [a] same thing, merge  [r] keep separate  [s]kip  [q]uit"
+
+
+def _render_match(store: Store, match: MatchRow, index: int, total: int) -> str:
+    lines = [f"--- [{index}/{total}] possibly the same thing"]
+    for node_id in (match.node_id, match.target_id):
+        node = store.get_node(node_id)
+        if node is None:
+            continue
+        lines += [f"[{node.type}] {node.title}", f"body:  {node.body}"]
+        for p in store.provenance_for(node.id):
+            lines.append(f'quote (masked): "{p.quote}"  [session {p.session_id}, turn {p.turn_uuid}, {_said(p)}]')
+    return "\n".join(lines)
+
+
+def _review_matches(store: Store, project_id: str, *, ask: Callable[[str], str],
+                    show: Callable[[str], None]) -> None:
+    listed = store.pending_matches(project_id)
+    show(f"{len(listed)} proposed match(es) to review. {MATCH_HELP}")
+    for i, item in enumerate(listed, 1):
+        # re-read: an earlier merge can change or settle a later proposal
+        match = next((m for m in store.pending_matches(project_id) if m.id == item.id), None)
+        if match is None:
+            continue
+        show(_render_match(store, match, i, len(listed)))
+        while True:
+            try:
+                choice = ask("action [a/r/s/q]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                show("review stopped")
+                return
+            if choice in ("a", "r"):
+                decide = review_actions.confirm_match if choice == "a" else review_actions.reject_match
+                result = decide(store, project_id, match.id, actor=ACTOR)
+                show(result.message)
+                if result.ok:
+                    break
+                continue
+            if choice == "s":
+                store.log_review_action(match.node_id, "skip", actor=ACTOR)
+                break
+            if choice == "q":
+                store.log_review_action(match.node_id, "quit", actor=ACTOR)
+                show("review stopped")
+                return
+            show(MATCH_HELP)
+    show("end of match review")
 
 
 def review_loop(
@@ -207,7 +258,7 @@ def review_loop(
 ) -> None:
     queue = store.review_queue(project_id)
     edges = store.pending_edges(project_id)
-    if not queue and not edges:
+    if not queue and not edges and not store.pending_matches(project_id):
         show("review queue is empty; nothing to review")
         return
     if queue:
@@ -222,5 +273,7 @@ def review_loop(
                 show("review stopped")
                 return
         show("end of review queue")
-    if edges:
-        _review_edges(store, project_id, store.pending_edges(project_id), ask=ask, show=show)
+    if edges and not _review_edges(store, project_id, store.pending_edges(project_id), ask=ask, show=show):
+        return
+    if store.pending_matches(project_id):
+        _review_matches(store, project_id, ask=ask, show=show)

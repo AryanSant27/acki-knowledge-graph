@@ -645,6 +645,21 @@ class Store:
             out.append(replace(row, target_id=target))
         return out
 
+    def get_match(self, match_id: str) -> MatchRow | None:
+        r = self._conn.execute(f"SELECT {_MATCH_COLS} FROM entity_matches WHERE id = ?", (match_id,)).fetchone()
+        return MatchRow(*r) if r else None
+
+    def set_match_status(self, match_id: str, status: str, *, actor: str) -> None:
+        if not actor.startswith(HUMAN_ACTOR_PREFIX):
+            raise PermissionError(f"only human: actors may decide a match (got {actor!r})")
+        with self.transaction():
+            cur = self._conn.execute(
+                "UPDATE entity_matches SET status = ?, decided_at = ? WHERE id = ?", (status, _now(), match_id)
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"match {match_id!r} does not exist")
+            self._log("decide_match", match_id, actor, {"status": status})
+
     def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
         """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.
 

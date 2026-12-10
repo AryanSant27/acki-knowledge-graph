@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .scanner import scan
-from .store import HUMAN_ACTOR_PREFIX, EdgeRow, NodeRow, Store
+from .store import HUMAN_ACTOR_PREFIX, EdgeRow, MatchRow, NodeRow, Store
 
 Code = Literal["ok", "not_found", "wrong_project", "refused", "conflict"]
 _DONE = ("rejected", "superseded")  # terminal statuses: no further decisions
@@ -155,6 +155,73 @@ def approve_edge(store: Store, project_id: str, edge_id: str, *, actor: str) -> 
 def reject_edge(store: Store, project_id: str, edge_id: str, *, actor: str) -> ActionResult:
     return _decide_edge(store, project_id, edge_id, actor, "rejected", "human_rejected",
                         "relationship rejected")
+
+
+def _title(store: Store, node_id: str) -> str:
+    node = store.get_node(node_id)
+    return node.title if node else node_id
+
+
+def _merge(store: Store, project_id: str, a_id: str, b_id: str, actor: str) -> ActionResult:
+    try:
+        survivor, merged = store.merge_entities(project_id, a_id, b_id, actor=actor)
+    except ValueError as exc:
+        return _no("refused", str(exc))
+    return _ok(f"merged: '{_title(store, merged)}' is now part of '{_title(store, survivor)}'")
+
+
+def merge(store: Store, project_id: str, a_id: str, b_id: str, *, actor: str) -> ActionResult:
+    """Make two entities one (the older survives)."""
+    if (bad := _human(actor)) is not None:
+        return bad
+    return _merge(store, project_id, a_id, b_id, actor)
+
+
+def unmerge(store: Store, project_id: str, node_id: str, *, actor: str) -> ActionResult:
+    if (bad := _human(actor)) is not None:
+        return bad
+    try:
+        parent = store.unmerge_entity(project_id, node_id, actor=actor)
+    except ValueError as exc:
+        return _no("refused", str(exc))
+    return _ok(f"unmerged: '{_title(store, node_id)}' is separate from '{_title(store, parent)}' again")
+
+
+def _proposed(store: Store, project_id: str, match_id: str) -> tuple[MatchRow | None, ActionResult | None]:
+    match = store.get_match(match_id)
+    if match is None:
+        return None, _no("not_found", "proposed match not found")
+    if match.project_id != project_id:
+        return None, _no("wrong_project", "proposed match not found")
+    if match.status != "proposed":
+        return None, _no("conflict", f"this match is already {match.status}")
+    return match, None
+
+
+def confirm_match(store: Store, project_id: str, match_id: str, *, actor: str) -> ActionResult:
+    """The two entities are the same thing: merge them."""
+    if (bad := _human(actor)) is not None:
+        return bad
+    with store.transaction():
+        match, err = _proposed(store, project_id, match_id)
+        if err is not None or match is None:
+            return err or _no("not_found", "proposed match not found")
+        result = _merge(store, project_id, match.node_id, match.target_id, actor)
+        if result.ok:
+            store.set_match_status(match.id, "confirmed", actor=actor)
+    return result
+
+
+def reject_match(store: Store, project_id: str, match_id: str, *, actor: str) -> ActionResult:
+    """They are different things; the pair is never proposed again."""
+    if (bad := _human(actor)) is not None:
+        return bad
+    with store.transaction():
+        match, err = _proposed(store, project_id, match_id)
+        if err is not None or match is None:
+            return err or _no("not_found", "proposed match not found")
+        store.set_match_status(match.id, "rejected", actor=actor)
+    return _ok("kept separate")
 
 
 def confirm_supersession(store: Store, project_id: str, edge_id: str, *, actor: str) -> ActionResult:

@@ -227,3 +227,62 @@ def test_select_prefers_shared_words_and_caps(store):
         entity(store, f"widget{i}")
     chosen = select_known(load_known(store, "p"), "the auth flow is broken")
     assert len(chosen) == 50 and chosen[0].node_id == wanted
+
+
+from acki_kg import cli, review_actions
+from acki_kg.reviewloop import review_loop
+from test_cli import env, open_store  # noqa: F401 - env is a fixture
+
+
+def propose(store, a, b, pid="p"):
+    return store.propose_match(pid, a, b, session_id="s9", quote="the authentication service")
+
+
+def test_confirm_merges_and_reject_is_remembered(store):
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    assert review_actions.confirm_match(store, "p", propose(store, new, old), actor="human:cli").ok
+    assert store.canonical_id(new) == old and store.pending_matches("p") == []
+
+    a, b = entity(store, "Cache"), entity(store, "Cash register")
+    assert review_actions.reject_match(store, "p", propose(store, b, a), actor="human:cli").ok
+    assert store.pending_matches("p") == [] and propose(store, b, a) is None and propose(store, a, b) is None
+    assert store.canonical_id(b) == b
+
+
+def test_second_proposal_follows_the_first_merge(store):
+    base, x, y = entity(store, "Auth Service"), entity(store, "authn"), entity(store, "login service")
+    m1, m2 = propose(store, x, base), propose(store, y, x)
+    review_actions.confirm_match(store, "p", m1, actor="human:cli")
+    [match] = store.pending_matches("p")
+    assert (match.id, match.target_id) == (m2, base)
+
+
+def test_non_human_cannot_decide(store):
+    a, b = entity(store, "A"), entity(store, "B")
+    res = review_actions.confirm_match(store, "p", propose(store, b, a), actor="auto:reviewer")
+    assert not res.ok and res.code == "refused" and store.canonical_id(b) == b
+
+
+def test_review_loop_third_phase(store):
+    old, new = entity(store, "Auth Service"), entity(store, "authentication service")
+    for n in (old, new):
+        store.set_status(n, "supported", actor="human:cli", reason="t")
+    propose(store, new, old)
+    shown: list[str] = []
+    review_loop(store, "p", ask=lambda _: "a", show=shown.append)
+    assert store.canonical_id(new) == old
+    text = "\n".join(shown)
+    assert "Auth Service" in text and "authentication service" in text
+
+
+def test_cli_entities_and_status(env, capsys):
+    with open_store(env) as s:
+        old, new = entity(s, "Auth Service", pid=env.pid), entity(s, "authentication service", pid=env.pid)
+        propose(s, new, old, pid=env.pid)
+    assert cli.main(["status"]) == 0
+    assert "proposed matches: 1" in capsys.readouterr().out
+    assert cli.main(["entities", "merge", new, old]) == 0
+    assert cli.main(["entities", "list"]) == 0
+    assert "also known as: authentication service" in capsys.readouterr().out
+    assert cli.main(["entities", "unmerge", new]) == 0
+    assert cli.main(["entities", "merge", old, old]) == 1

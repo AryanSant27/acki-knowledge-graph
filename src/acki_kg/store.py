@@ -19,7 +19,7 @@ import re
 import sqlite3
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib import resources
 from pathlib import Path
@@ -94,6 +94,22 @@ class QueuedSession:
     transcript_path: str
     state: str
     enqueued_at: str
+
+
+@dataclass(frozen=True)
+class MatchRow:
+    """A proposal that two entities are the same thing."""
+
+    id: str
+    project_id: str
+    node_id: str
+    target_id: str
+    status: str
+    session_id: str
+    quote: str
+
+
+_MATCH_COLS = "id, project_id, node_id, target_id, status, session_id, quote"
 
 
 @dataclass(frozen=True)
@@ -590,6 +606,44 @@ class Store:
             )
             self._log("unmerge", node_id, actor, {"from": parent})
         return parent
+
+    def propose_match(
+        self, project_id: str, node_id: str, target_id: str, *, session_id: str, quote: str
+    ) -> str | None:
+        """Record that two entities may be one. None if the pair was ever proposed, either way round."""
+        with self.transaction():
+            self._entity(project_id, node_id)
+            self._entity(project_id, target_id)
+            if node_id == target_id or self._conn.execute(
+                "SELECT 1 FROM entity_matches WHERE (node_id = ? AND target_id = ?) "
+                "OR (node_id = ? AND target_id = ?)", (node_id, target_id, target_id, node_id),
+            ).fetchone():
+                return None
+            match_id = "m_" + uuid4().hex
+            self._conn.execute(
+                "INSERT INTO entity_matches(id, project_id, node_id, target_id, session_id, quote, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (match_id, project_id, node_id, target_id, session_id, quote, _now()),
+            )
+            self._log("propose_match", node_id, "system", {"match": match_id, "target": target_id})
+        return match_id
+
+    def pending_matches(self, project_id: str) -> list[MatchRow]:
+        """Proposals still worth deciding, with the target resolved to its survivor."""
+        rows = self._conn.execute(
+            f"SELECT {_MATCH_COLS} FROM entity_matches WHERE project_id = ? AND status = 'proposed' "
+            "ORDER BY created_at, rowid", (project_id,),
+        ).fetchall()
+        out: list[MatchRow] = []
+        for r in rows:
+            row = MatchRow(*r)
+            target = self.canonical_id(row.target_id)
+            ends = [self.get_node(row.node_id), self.get_node(target)]
+            if (self._merged_into(row.node_id) is not None or target == row.node_id
+                    or any(n is None or n.status == "rejected" for n in ends)):
+                continue
+            out.append(replace(row, target_id=target))
+        return out
 
     def find_node(self, project_id: str, type: NodeType, title: str) -> NodeRow | None:
         """Oldest node of this project and type whose title matches case/whitespace/Unicode-insensitively.

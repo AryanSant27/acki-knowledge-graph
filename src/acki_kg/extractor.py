@@ -38,6 +38,12 @@ class ExtractedRecord(_Evidenced):
     quote: str = Field(min_length=1)
     turn_uuid: str = Field(min_length=1)
     confidence: float = Field(ge=0, le=1)
+    same_as: str | None = None  # id of a known entity; only meaningful for Entity records
+
+    @field_validator("same_as", mode="before")
+    @classmethod
+    def _bad_same_as_is_ignored(cls, v: object) -> str | None:
+        return v if isinstance(v, str) and v else None
 
 
 class ExtractedEdge(_Evidenced):

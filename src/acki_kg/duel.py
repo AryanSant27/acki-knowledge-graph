@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .config import Settings
+from .entities import load_known
 from .llm import LlmClient
 from .pipeline import (ACTOR, IngestReport, _clean, _CountingClient, _extract, _mask_turns,
                        _propose_supersessions, _Record, _write_extracted)
@@ -207,7 +208,8 @@ def ingest_duel(store: Store, client: LlmClient, settings: Settings, *, duel: Du
                + "\n\n")
     extracted = _extract(counting, settings, sid, run_id, turns, flagged_turns,
                          system=DUEL_EXTRACT_SYSTEM, preface=preface,
-                         seed={"conclusion": conclusion}, drop_types=frozenset({"Decision"}))
+                         seed={"conclusion": conclusion}, drop_types=frozenset({"Decision"}),
+                         known=load_known(store, pid))
     report.llm_calls = counting.calls
     extracted.records.insert(0, conclusion)
 

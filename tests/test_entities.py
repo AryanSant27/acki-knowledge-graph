@@ -149,3 +149,81 @@ def test_unmerge_restores_retrieval_exactly(store):
     store.merge_entities("p", old, new, actor="human:cli")
     store.unmerge_entity("p", new, actor="human:cli")
     assert snapshot() == before
+
+
+import json
+
+from acki_kg.config import Settings
+from acki_kg.entities import load_known, select_known
+from acki_kg.pipeline import ingest_session
+from acki_kg.project import Project
+
+
+class Llm:
+    """Emits one Entity named `title`; same_as is added when given."""
+
+    def __init__(self, title, text, turn, **extra):
+        self.record = {"local_id": "e", "type": "Entity", "title": title, "body": "b", "quote": text,
+                       "turn_uuid": turn, "confidence": 0.9, **extra}
+        self.prompts = []
+
+    def complete(self, prompt, *, system, model):
+        self.prompts.append(prompt)
+        return json.dumps({"records": [self.record], "edges": []})
+
+
+def talk(store, tmp_path, sid, title, **extra):
+    text = f"The {title} needs a rate limit before release."
+    path = tmp_path / f"{sid}.jsonl"
+    path.write_text(json.dumps({
+        "type": "assistant", "uuid": f"{sid}-a", "sessionId": sid, "cwd": str(tmp_path),
+        "timestamp": "2026-11-10T10:00:00Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}) + "\n", encoding="utf-8")
+    llm = Llm(title, text, f"{sid}-a", **extra)
+    ingest_session(store, llm, Settings(db_path=tmp_path / "kg.db"), transcript_path=path,
+                   project=Project("p", tmp_path, "t"))
+    return llm
+
+
+def entities_of(store):
+    return {n.title: n.id for n in store.list_nodes("p") if n.type == "Entity"}
+
+
+def test_same_as_creates_a_second_entity_and_one_proposal(tmp_path, store):
+    old = entity(store, "Auth Service")
+    llm = talk(store, tmp_path, "s2", "authentication service", same_as="k1")
+    assert '"k1"' in llm.prompts[0] and "Auth Service" in llm.prompts[0]
+    ids = entities_of(store)
+    [match] = store.pending_matches("p")
+    assert (match.node_id, match.target_id) == (ids["authentication service"], old)
+
+
+def test_confirmed_name_attaches_without_a_proposal(tmp_path, store):
+    old = entity(store, "Auth Service")
+    talk(store, tmp_path, "s2", "authentication service", same_as="k1")
+    new = entities_of(store)["authentication service"]
+    store.merge_entities("p", old, new, actor="human:cli")
+    talk(store, tmp_path, "s3", "authentication service", same_as="k1")
+    assert entities_of(store) == {"Auth Service": old} and store.pending_matches("p") == []
+
+
+@pytest.mark.parametrize("same_as", ["k9", "", 5, None])
+def test_bad_same_as_is_ignored(tmp_path, store, same_as):
+    entity(store, "Auth Service")
+    talk(store, tmp_path, "s2", "billing worker", same_as=same_as)
+    assert "billing worker" in entities_of(store) and store.pending_matches("p") == []
+
+
+def test_flagged_and_other_project_entities_are_never_offered(tmp_path, store):
+    entity(store, "Secret Vault", needs_human=True)
+    entity(store, "Other Project Thing", pid="q")
+    llm = talk(store, tmp_path, "s2", "billing worker")
+    assert "Secret Vault" not in llm.prompts[0] and "Other Project Thing" not in llm.prompts[0]
+
+
+def test_select_prefers_shared_words_and_caps(store):
+    wanted = entity(store, "Auth Service")
+    for i in range(60):
+        entity(store, f"widget{i}")
+    chosen = select_known(load_known(store, "p"), "the auth flow is broken")
+    assert len(chosen) == 50 and chosen[0].node_id == wanted
